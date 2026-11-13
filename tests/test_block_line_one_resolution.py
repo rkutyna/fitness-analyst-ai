@@ -234,8 +234,52 @@ def test_a_malformed_history_never_grades_at_the_undated_value(conn, tools):
     # Length is still measurable without the line.
     assert analysis.longest_block_minutes(conn, start, end) == 10.0
     out = tools.get_block_structure(day="2030-04-12")
-    assert "qualified_block_min" not in out
-    assert "cannot be graded" in out["error"]
+    assert "error" not in out
+    assert out["qualified_block_min"] is None
+    assert out["block_line"] == "invalid"
+    assert "cannot be graded" in out["note"]
+
+
+def test_a_malformed_history_still_returns_the_structure_through_the_tool(conn, tools):
+    """Finding 2 of the second review: block lengths need no line.
+
+    A 40-minute block (the length a decoupling rule governs, which needs no
+    line) and a 10-minute block on two days: through the tool's own entry
+    point, each day keeps its lengths, reps and heart rates; the mean-HR
+    figures are withheld and every session and day says why, and no ceiling
+    is stated at all.
+    """
+    vaultmod.set_block_qualify_hr_max(conn, 145)
+    _run_session(conn, "2030-04-12", "2030-04-12T12:00:00Z",
+                 [(120, 141.0, 10.0, 150.0)])          # 120 buckets = 40.0 min
+    _one_run(conn, "2030-04-13", 143.0)                # 10.0 min
+    _store_malformed(conn)
+    conn.commit()
+    for day, minutes, hr in (("2030-04-12", 40.0, 141.0), ("2030-04-13", 10.0, 143.0)):
+        out = tools.get_block_structure(day=day)
+        assert "error" not in out, out
+        assert out["longest_block_min"] == minutes
+        assert out["qualified_block_min"] is None
+        assert out["qualified_is_longest"] is None
+        assert out["block_line"] == "invalid"
+        assert "cannot be graded" in out["note"]
+        assert "hr_ceiling_for_qualifying" not in out
+        [session] = out["sessions"]
+        assert session["longest_block_min"] == minutes
+        assert session["unbridged_min"] == minutes
+        assert session["avg_hr_longest_block"] == hr
+        assert session["reps"] and session["reps"][0]["minutes"] == minutes
+        assert session["qualified_block_min"] is None
+        assert session["block_line"] == "invalid"
+        assert "cannot be graded" in session["note"]
+    # The same vault with the malformed key removed grades both days again.
+    conn.execute("DELETE FROM vault_meta WHERE key = ?",
+                 (vaultmod.BLOCK_QUALIFY_HR_MAX_HISTORY_KEY,))
+    conn.commit()
+    out = tools.get_block_structure(day="2030-04-13")
+    assert out["qualified_block_min"] == 10.0
+    assert out["hr_ceiling_for_qualifying"] == 145.0
+    assert "block_line" not in out and "block_line" not in out["sessions"][0]
 
 
 def test_a_malformed_history_reads_as_invalid_in_settings(vault, conn):
@@ -303,3 +347,39 @@ def test_derive_never_reads_the_block_line(conn, monkeypatch):
     assert conn.execute("SELECT sum FROM daily_metrics WHERE metric = ? "
                         "AND date = '2030-04-12'",
                         (derive.BLOCK_METRIC,)).fetchone()[0] == 10.0
+
+
+def test_a_malformed_history_marks_the_presentation_line_cannot_be_graded(conn):
+    """observations.week_lines: a null qualified figure says why it is null."""
+    from health_advisor import observations
+
+    _one_run(conn, "2030-04-09", 139.0)      # a Tuesday; the week starts 04-08
+    conn.commit()
+    [graded] = observations.week_lines(conn, "2030-04-08")
+    assert "block_line" not in graded
+    _store_malformed(conn)
+    conn.commit()
+    [line] = observations.week_lines(conn, "2030-04-08")
+    assert line["longest_block_min"] == 10.0
+    assert line["qualified_block_min"] is None
+    assert line["block_line"] == analysis.LINE_INVALID
+
+
+def test_a_malformed_history_refuses_the_block_cross_check_rather_than_read_zero(
+        vault_path, conn):
+    """An analyst's 'nothing qualified' (0.0) must not cross-check against an
+    oracle that cannot grade: the null would otherwise default to 0.0."""
+    from health_advisor import analyst_crosscheck as check
+    from tests.test_analyst_crosscheck import _envelope
+
+    _one_run(conn, "2030-04-12", 160.0)      # over every line: 0.0 qualified
+    conn.commit()
+    envelope = _envelope("block_structure",
+                         ["date_yyyymmdd", "longest_block_min", "qualified_block_min"],
+                         ["count", "min", "min"], [[20300412, 10.0, 0.0]])
+    assert check.cross_check(vault_path, envelope).verification == "cross_checked"
+    _store_malformed(conn)
+    conn.commit()
+    result = check.cross_check(vault_path, envelope)
+    assert result.verification == "refused_disagreement"
+    assert "cannot be graded" in result.reason

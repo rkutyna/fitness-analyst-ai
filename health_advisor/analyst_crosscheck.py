@@ -280,6 +280,12 @@ def _check_block_structure(conn, table: dict) -> CrossCheck:
         ).fetchall()
         blocks = [analysis.longest_block(conn, row[0], row[1], on=day)
                   for row in session_rows]
+        if any(block.get("line") == analysis.LINE_INVALID for block in blocks):
+            # Downstream #683: with no readable line no qualified figure can
+            # be recomputed, and "none qualified" (0.0) is not the oracle.
+            return CrossCheck("refused_disagreement", "block_structure",
+                              reason="blocks cannot be graded: the stored "
+                                     "block-line history is invalid")
         longest = max((block["bridged_min"] for block in blocks), default=0.0)
         qualified_values = [block["qualified_min"] for block in blocks
                            if block["qualified_min"] is not None]

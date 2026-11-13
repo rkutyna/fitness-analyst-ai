@@ -3604,9 +3604,12 @@ NOT_SYNCED_HR_NOTE = ("The heart rate for this session has not synced yet, so "
                       "its blocks cannot be graded.")
 
 
-BLOCK_LINE_INVALID_ERROR = (
+BLOCK_LINE_INVALID_NOTE = (
     "blocks cannot be graded: the vault's stored block-line history is invalid "
     "and must be corrected; no block is judged against any other line")
+#: The ``block_line`` value a session and the day carry when the stored
+#: history is invalid: block lengths are measured, the mean-HR verdict is not.
+BLOCK_LINE_INVALID = "invalid"
 
 
 @tool
@@ -3627,9 +3630,10 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
                              than longest_block_min — check qualified_is_longest.
                              Null means "nothing ran easy enough to count
                              toward the ramp" ONLY when the session has no "hr"
-                             key — it does NOT mean they did not run. With
+                             and no "block_line" key — it does NOT mean they did not run. With
                              "hr": "not_synced" the heart rate has not arrived
-                             yet, so null there says nothing about effort.
+                             yet, and with "block_line": "invalid" the stored line
+                             cannot be read: null there says nothing about effort.
       qualified_is_longest   true when the qualifying block IS the longest block
                              (same start and end); false when it is a shorter
                              block; null when qualified_block_min is null. On the
@@ -3646,6 +3650,11 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
       reps                   every block in the session, longest first
       hr                     "not_synced" when the session has buckets but none
                              carries a heart rate yet; absent otherwise.
+      block_line             "invalid" (on each session and the day) when the
+                             vault's stored block-line history is invalid: the
+                             lengths, reps and heart rates are still measured,
+                             no qualified figure and no ceiling is given, and
+                             the note says the blocks cannot be graded.
 
     The bridge rule: up to two consecutive 16-18 min/mi buckets may join two jog
     segments when heart rate confirms the user was still running (>= 130 bpm)
@@ -3665,11 +3674,6 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
         return {"error": err}
     conn = ctx.read_only()
     try:
-        try:
-            A.V.block_qualify_hr_max_history(conn)
-        except A.V.BlockLineHistoryInvalid:
-            # Downstream #683: never grade at the undated line instead.
-            return {"day": day, "error": BLOCK_LINE_INVALID_ERROR}
         active = db.workout_mark_condition(conn, "w")
         marked = db.workout_mark_condition(conn, "w", marked=True)
         rows = conn.execute(
@@ -3725,10 +3729,19 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
                 # Distance and steps synced but no heart rate: qualified_block_min
                 # is null for a reason the model must not read as "too hard".
                 entry.update(hr=block["hr"], note=NOT_SYNCED_HR_NOTE)
+            elif block.get("line") == A.LINE_INVALID:
+                # Downstream #683: the stored history is invalid. The structure
+                # is measured; the mean-HR verdict is withheld, never judged at
+                # another line, and the null must not read as "too hard".
+                entry.update(block_line=BLOCK_LINE_INVALID,
+                             note=BLOCK_LINE_INVALID_NOTE)
             sessions.append(entry)
         # Downstream #683: the line in force on this day, the one its
-        # sessions were just graded by.
-        hr_ceiling = A.mx.block_qualify_hr_max(conn, on=day)
+        # sessions were just graded by; none at all when it is invalid.
+        try:
+            hr_ceiling = A.mx.block_qualify_hr_max(conn, on=day)
+        except A.V.BlockLineHistoryInvalid:
+            hr_ceiling = None
     finally:
         conn.close()
     if not sessions and rows and skipped_walks_measured == 0:
@@ -3755,8 +3768,19 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
                 "qualified_is_longest": None,
                 "samples": "not_synced" if unsynced else "not_recorded",
                 "note": NOT_SYNCED_NOTE if unsynced else NOT_RECORDED_NOTE,
-                "hr_ceiling_for_qualifying": hr_ceiling}
+                **({"hr_ceiling_for_qualifying": hr_ceiling}
+                   if hr_ceiling is not None
+                   else {"block_line": BLOCK_LINE_INVALID})}
     best = max(measured, key=lambda s: s["longest_block_min"])
+    if hr_ceiling is None:
+        # Downstream #683: no line, so no qualified figure for the day either;
+        # the lengths above stand and the day says why it is not graded.
+        return {
+            "day": day, "sessions": sessions, "excluded_count": excluded,
+            "longest_block_min": best["longest_block_min"],
+            "qualified_block_min": None, "qualified_is_longest": None,
+            "block_line": BLOCK_LINE_INVALID, "note": BLOCK_LINE_INVALID_NOTE,
+        }
     qualified = [s["qualified_block_min"] for s in measured
                  if s["qualified_block_min"] is not None]
     day_qualified = max(qualified) if qualified else None

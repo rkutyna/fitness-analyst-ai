@@ -175,7 +175,7 @@ def _session_line(conn: sqlite3.Connection, workout: sqlite3.Row) -> dict:
     block = analysis.longest_block(conn, start, end, on=workout["local_date"])
     jog_minutes = round(sum(bool(row["is_jog"]) for row in buckets)
                         * metrics.IMPACT_BUCKET_SECONDS / 60.0, 1)
-    return {
+    line = {
         "date": workout["local_date"],
         "workout_key": workout["dedupe_key"],
         "type": workout["workout_type"],
@@ -186,6 +186,11 @@ def _session_line(conn: sqlite3.Connection, workout: sqlite3.Row) -> dict:
         "reps": block["reps"],
         "observations": [],
     }
+    if block.get("line") == analysis.LINE_INVALID:
+        # Downstream #683: the null qualified figure is "cannot be graded",
+        # never "nothing qualified".
+        line["block_line"] = analysis.LINE_INVALID
+    return line
 
 
 def week_lines(conn: sqlite3.Connection, monday: str) -> list[dict]:

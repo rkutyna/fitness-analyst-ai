@@ -726,6 +726,112 @@ def set_block_qualify_hr_max(
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(ceiling),))
 
 
+# Downstream #683: a grading rule is read as of the graded day. The ceiling
+# above is ONE value for every date; a plan that changed its block line has a
+# dated history instead, stored under this key as a JSON step function
+# ``[{"from": "YYYY-MM-DD", "bpm": <float>}, ...]``, strictly increasing in
+# ``from``. Each value is in force from its ``from`` (a local date, inclusive)
+# up to the day before the next entry's; the last one is open-ended. A day
+# before the first ``from`` is NOT covered: it reads the undated ceiling above
+# (or the engine default), never "no ceiling". An absent key is today's
+# behaviour exactly. The consumer supplies the values; the engine holds none.
+BLOCK_QUALIFY_HR_MAX_HISTORY_KEY = "block_qualify_hr_max_history"
+
+
+def _checked_ceiling(value) -> float:
+    try:
+        ceiling = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("block_qualify_hr_max must be a finite number") from None
+    if not math.isfinite(ceiling) or ceiling <= 0 or ceiling >= 300:
+        raise ValueError("block_qualify_hr_max must be a finite bpm ceiling")
+    return ceiling
+
+
+def _checked_history(entries) -> tuple[tuple[date, float], ...]:
+    """Validate a block-line history; refuse rather than guess (downstream #683)."""
+    if isinstance(entries, (str, bytes, dict)) or not isinstance(entries, Iterable):
+        raise ValueError("block_qualify_hr_max_history must be a list of entries")
+    out: list[tuple[date, float]] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            if set(entry) != {"from", "bpm"}:
+                raise ValueError(
+                    "a block_qualify_hr_max_history entry holds exactly "
+                    "'from' and 'bpm'")
+            start, bpm = entry["from"], entry["bpm"]
+        else:
+            try:
+                start, bpm = entry
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "a block_qualify_hr_max_history entry is (from, bpm)") from None
+        if isinstance(start, datetime) or not isinstance(start, (date, str)):
+            raise ValueError("a block_qualify_hr_max_history 'from' is a local date")
+        if isinstance(start, str):
+            try:
+                parsed = date.fromisoformat(start)
+            except ValueError:
+                parsed = None
+            if parsed is None or parsed.isoformat() != start:
+                raise ValueError(
+                    "a block_qualify_hr_max_history 'from' is an ISO local date "
+                    "(YYYY-MM-DD)")
+            start = parsed
+        if isinstance(bpm, bool):
+            raise ValueError("block_qualify_hr_max must be a finite number")
+        out.append((start, _checked_ceiling(bpm)))
+    if not out:
+        raise ValueError("block_qualify_hr_max_history needs at least one entry; "
+                         "clear it with None")
+    for (earlier, _), (later, _) in zip(out, out[1:]):
+        if later <= earlier:
+            raise ValueError(
+                "block_qualify_hr_max_history 'from' dates must strictly increase "
+                f"({earlier.isoformat()} then {later.isoformat()})")
+    return tuple(out)
+
+
+def block_qualify_hr_max_history(
+    conn: sqlite3.Connection,
+) -> tuple[tuple[date, float], ...] | None:
+    """The vault's dated block-line history as ``((from, bpm), ...)``, or ``None``.
+
+    ``None`` means none is declared. A stored value that does not validate
+    raises ``ValueError``: grading every day at the undated ceiling instead
+    would re-grade the past silently.
+    """
+    raw = _vault_meta_value(conn, BLOCK_QUALIFY_HR_MAX_HISTORY_KEY)
+    if raw is None:
+        return None
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        raise ValueError("stored block_qualify_hr_max_history is not JSON") from None
+    return _checked_history(entries)
+
+
+def set_block_qualify_hr_max_history(conn: sqlite3.Connection, entries) -> None:
+    """Declare (or, with ``None``, clear) the dated block-line history.
+
+    ``entries`` is an iterable of ``{"from": "YYYY-MM-DD", "bpm": n}`` dicts or
+    ``(from, bpm)`` pairs, ``from`` strictly increasing. The undated ceiling
+    (``set_block_qualify_hr_max``) is left as it is: it still answers an
+    undated read and every day before the first ``from``.
+    """
+    if entries is None:
+        conn.execute("DELETE FROM vault_meta WHERE key = ?",
+                     (BLOCK_QUALIFY_HR_MAX_HISTORY_KEY,))
+        return
+    history = _checked_history(entries)
+    value = json.dumps([{"from": start.isoformat(), "bpm": bpm}
+                        for start, bpm in history], separators=(",", ":"))
+    conn.execute(
+        "INSERT INTO vault_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (BLOCK_QUALIFY_HR_MAX_HISTORY_KEY, value))
+
+
 def date_of_birth(conn: sqlite3.Connection) -> date | None:
     """The vault's declared birth date, or ``None`` if it has not been stated.
 
@@ -1598,13 +1704,14 @@ def _daily_stats_at(path: Path) -> tuple[int, list]:
 
 
 def _tuning_settings_at(path: Path) -> dict[str, str]:
-    """Read the two analysis settings that a rebuild must carry forward."""
+    """Read the analysis settings that a rebuild must carry forward."""
     conn = db.connect(path, read_only=True)
     try:
         try:
             rows = conn.execute(
                 "SELECT key, value FROM vault_meta WHERE key IN "
-                "('workout_source_arbitration_from', 'block_qualify_hr_max')"
+                "('workout_source_arbitration_from', 'block_qualify_hr_max', "
+                f"'{BLOCK_QUALIFY_HR_MAX_HISTORY_KEY}')"
             ).fetchall()
         except sqlite3.Error:
             return {}
@@ -2043,6 +2150,9 @@ def build_vault(
         if existing_tuning.get("block_qualify_hr_max") is not None:
             set_block_qualify_hr_max(
                 target, float(existing_tuning["block_qualify_hr_max"]))
+        if existing_tuning.get(BLOCK_QUALIFY_HR_MAX_HISTORY_KEY) is not None:
+            set_block_qualify_hr_max_history(
+                target, json.loads(existing_tuning[BLOCK_QUALIFY_HR_MAX_HISTORY_KEY]))
         if history is not None:
             target.execute(
                 "INSERT OR REPLACE INTO vault_meta (key, value) "

@@ -172,7 +172,7 @@ def coverage(conn: sqlite3.Connection, start: str, end: str) -> dict:
 def _session_line(conn: sqlite3.Connection, workout: sqlite3.Row) -> dict:
     start, end = workout["start_utc"], workout["end_utc"]
     buckets = metrics.bucket_series(conn, start, end)
-    block = analysis.longest_block(conn, start, end)
+    block = analysis.longest_block(conn, start, end, on=workout["local_date"])
     jog_minutes = round(sum(bool(row["is_jog"]) for row in buckets)
                         * metrics.IMPACT_BUCKET_SECONDS / 60.0, 1)
     return {

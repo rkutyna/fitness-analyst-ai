@@ -278,7 +278,8 @@ def _check_block_structure(conn, table: dict) -> CrossCheck:
             "AND workout_type IN ('running', 'walking', 'hiking') ORDER BY start_utc",
             (day,),
         ).fetchall()
-        blocks = [analysis.longest_block(conn, row[0], row[1]) for row in session_rows]
+        blocks = [analysis.longest_block(conn, row[0], row[1], on=day)
+                  for row in session_rows]
         longest = max((block["bridged_min"] for block in blocks), default=0.0)
         qualified_values = [block["qualified_min"] for block in blocks
                            if block["qualified_min"] is not None]

@@ -646,12 +646,45 @@ def is_block_bucket(bucket: dict) -> bool:
 DEFAULT_BLOCK_QUALIFY_HR_MAX = 150.0
 
 
-def block_qualify_hr_max(conn) -> float:
-    """Return the vault ceiling, or DEFAULT_BLOCK_QUALIFY_HR_MAX when undeclared."""
+def block_qualify_hr_max_in_force(history, undated: float, on) -> float:
+    """The block line in force on local date ``on`` (downstream #683).
+
+    ``history`` is ``((from, bpm), ...)`` strictly increasing in ``from``, as
+    ``vault.block_qualify_hr_max_history`` returns it, or ``None``. The value
+    in force is the last entry whose ``from`` is on or before ``on``. A day
+    before the first ``from``, an absent history and an undated read
+    (``on=None``) all take ``undated``: an uncovered day is graded by the
+    vault's undated ceiling, never by no ceiling.
+    """
+    if not history or on is None:
+        return undated
+    day = date.fromisoformat(on) if isinstance(on, str) else on
+    if isinstance(day, datetime):
+        day = day.date()
+    value = undated
+    for start, bpm in history:
+        if start > day:
+            break
+        value = bpm
+    return value
+
+
+def block_qualify_hr_max(conn, on=None) -> float:
+    """The block-qualification HR ceiling, as of local date ``on`` when given.
+
+    Undated (``on=None``) it is the vault ceiling, or
+    DEFAULT_BLOCK_QUALIFY_HR_MAX when undeclared, exactly as before
+    downstream #683. Dated, a declared ``vault.block_qualify_hr_max_history``
+    decides the days it covers (``block_qualify_hr_max_in_force``).
+    """
     from . import vault
 
     configured = vault.block_qualify_hr_max(conn)
-    return configured if configured is not None else DEFAULT_BLOCK_QUALIFY_HR_MAX
+    undated = configured if configured is not None else DEFAULT_BLOCK_QUALIFY_HR_MAX
+    if on is None:
+        return undated
+    return block_qualify_hr_max_in_force(
+        vault.block_qualify_hr_max_history(conn), undated, on)
 
 # Bedtime plan bands from P7-1, adopted at the Week 7 review on 2026-08-16.
 # Values are hours since the previous day's noon: 23:00 is 11.0 and 00:30 is

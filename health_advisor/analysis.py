@@ -331,17 +331,69 @@ def longest_block_from_buckets(buckets: list[dict], bridge: bool = True,
     return out
 
 
-def longest_block(conn, start_utc: str, end_utc: str, bridge: bool = True) -> dict:
+def session_local_date(conn, start_utc: str, end_utc: str) -> str:
+    """The local date a session window is graded on (downstream #683).
+
+    The workout row's own ``local_date`` (derived at ingest from the sample's
+    original offset, the date every day-keyed reader files the session under)
+    when a workout has exactly this window; else the workout that contains its
+    start; else the start converted to the vault's declared zone, or the UTC
+    date when the vault declares none.
+    """
+    for sql, args in (
+            ("SELECT local_date FROM workouts WHERE start_utc = ? AND end_utc = ? "
+             "ORDER BY id LIMIT 1", (start_utc, end_utc)),
+            ("SELECT local_date FROM workouts WHERE start_utc <= ? AND end_utc > ? "
+             "ORDER BY start_utc DESC, id LIMIT 1", (start_utc, start_utc))):
+        try:
+            row = conn.execute(sql, args).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row and row[0]:
+            return row[0]
+    moment = datetime.strptime(start_utc, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
+    zone = V.local_timezone(conn)
+    if zone:
+        from zoneinfo import ZoneInfo
+        moment = moment.astimezone(ZoneInfo(zone))
+    return moment.date().isoformat()
+
+
+def block_ceiling_for_session(conn, start_utc: str, end_utc: str,
+                              on: str | date | None = None) -> float:
+    """The block line a session is graded by: the one in force on its local date.
+
+    Downstream #683 ("grade at what the plan said at the time"). A vault with
+    no dated history takes the undated ceiling without resolving a date, so
+    its figures are exactly what they were before the history existed.
+    """
+    undated = mx.block_qualify_hr_max(conn)
+    history = V.block_qualify_hr_max_history(conn)
+    if history is None:
+        return undated
+    if on is None:
+        on = session_local_date(conn, start_utc, end_utc)
+    return mx.block_qualify_hr_max_in_force(history, undated, on)
+
+
+def longest_block(conn, start_utc: str, end_utc: str, bridge: bool = True,
+                  on: str | date | None = None) -> dict:
     """Block structure for one session window. See longest_block_from_buckets.
 
     This is the governing dial for whether the plan progresses: the longest
     continuous block at or below the vault-configured HR ceiling. Until this
     existed it was computed nowhere and derived by hand at
     the review, which is a governor in name only. F2-1 / W7-2.
+
+    The ceiling is the one in force on the session's local date
+    (``block_ceiling_for_session``): a grading rule is read as of the graded
+    day. ``on`` names that date when the caller already knows it; otherwise
+    it is resolved from the window (``session_local_date``).
     """
     return longest_block_from_buckets(
         mx.bucket_series(conn, start_utc, end_utc), bridge=bridge,
-        hr_ceiling=mx.block_qualify_hr_max(conn),
+        hr_ceiling=block_ceiling_for_session(conn, start_utc, end_utc, on),
     )
 
 

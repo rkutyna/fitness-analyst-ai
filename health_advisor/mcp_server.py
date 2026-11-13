@@ -3678,7 +3678,7 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
         skipped_walks_unmeasured = []
         skipped_walks_measured = 0
         for w in rows:
-            block = A.longest_block(conn, w["start_utc"], w["end_utc"])
+            block = A.longest_block(conn, w["start_utc"], w["end_utc"], on=day)
             if not block["reps"] and w["workout_type"] != "running":
                 if A.mx.session_hr_figures(conn, w["start_utc"], w["end_utc"],
                                            w["avg_heart_rate"])["n_buckets"] == 0:
@@ -3716,7 +3716,9 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
                 # is null for a reason the model must not read as "too hard".
                 entry.update(hr=block["hr"], note=NOT_SYNCED_HR_NOTE)
             sessions.append(entry)
-        hr_ceiling = A.mx.block_qualify_hr_max(conn)
+        # Downstream #683: the line in force on this day, the one its
+        # sessions were just graded by.
+        hr_ceiling = A.mx.block_qualify_hr_max(conn, on=day)
     finally:
         conn.close()
     if not sessions and rows and skipped_walks_measured == 0:

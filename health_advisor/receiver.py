@@ -64,6 +64,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from . import build_info
 from . import db
 from . import chat
 from .context import VaultContext
@@ -773,6 +774,12 @@ def _health(ctx, corpus_path: str | None = None):
             # (date_of_birth). A phone that does not see the key must not send
             # it, because an older server would refuse the unknown field.
             "characteristics_supported": True,
+            # Which engine build is answering (downstream #696): the package
+            # version plus a short source revision when known, computed once
+            # at import (build_info). A client whose capability flags did not
+            # change can still see that the server was upgraded. Public
+            # already: the engine's source is published; no path or host.
+            "engine_build": build_info.ENGINE_BUILD,
             "openrouter_api_key_source": llm.OPENROUTER_API_KEY_SOURCE,
             **_corpus_status(corpus_path)}
     if payload["workout_elevation_supported"]:

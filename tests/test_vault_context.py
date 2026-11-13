@@ -312,6 +312,7 @@ def test_an_undeclared_vault_reads_none_and_is_not_defaulted(tmp_path):
     assert ctx.settings() == {
         "local_timezone": None, "unit_system": None, "units": None,
         "workout_source_arbitration_from": None, "block_qualify_hr_max": None,
+        "block_qualify_hr_max_history": None,
     }
 
 
@@ -329,6 +330,7 @@ def test_settings_tolerates_an_absent_vault_meta_table_and_reads_declarations(
     assert blank == {
         "local_timezone": None, "unit_system": None, "units": None,
         "workout_source_arbitration_from": None, "block_qualify_hr_max": None,
+        "block_qualify_hr_max_history": None,
     }
 
     declared_path = tmp_path / "declared.db"
@@ -382,4 +384,5 @@ def test_a_declaration_can_be_cleared(tmp_path):
     assert ctx.settings() == {
         "local_timezone": None, "unit_system": None, "units": None,
         "workout_source_arbitration_from": None, "block_qualify_hr_max": None,
+        "block_qualify_hr_max_history": None,
     }

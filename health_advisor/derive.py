@@ -371,7 +371,9 @@ def _dial_for_day(conn, day: str) -> dict:
     unsynced, not_recorded = A.unmeasured_workout_days(conn, day, day)
     if day in unsynced or day in not_recorded:
         return out
-    blocks = [A.longest_block(conn, w["start_utc"], w["end_utc"])["bridged_min"]
+    # Length only: never reads the block line (downstream #683), so no state
+    # of its dated history can cost this row or any other in the batch.
+    blocks = [A.longest_block_minutes(conn, w["start_utc"], w["end_utc"])
               for w in conn.execute(
                   "SELECT start_utc, end_utc FROM workouts WHERE local_date = ?",
                   (day,))]

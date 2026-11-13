@@ -17,6 +17,7 @@ import math
 import os
 import sqlite3
 import tempfile
+import logging
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -28,6 +29,8 @@ from . import db
 from . import hr_zones
 from . import metrics
 from . import unit_factors as _uf
+
+_log = logging.getLogger(__name__)
 
 
 # D3 raw-series contract.  Keep the reason beside each entry so adding a
@@ -709,18 +712,53 @@ def block_qualify_hr_max(conn: sqlite3.Connection) -> float | None:
 
 
 def set_block_qualify_hr_max(
-    conn: sqlite3.Connection, ceiling: float | None,
+    conn: sqlite3.Connection, ceiling: float | None, *,
+    effective_from: date | str | None = None,
 ) -> None:
-    """Declare (or clear) the vault's qualifying-block HR ceiling."""
+    """Declare (or clear) the vault's qualifying-block HR ceiling.
+
+    Without ``effective_from`` and without a dated history (below) this is
+    the one undated value, read for every day, exactly as it always was.
+
+    Downstream #683: once a vault has a dated history, the undated value no
+    longer decides any day on or after the history's first ``from``, so
+    rewriting it would change nothing the user sees while appearing to
+    succeed. Changing the line is then a NEW DATED ENTRY: pass
+    ``effective_from`` (a local date) and the value is appended to the history
+    from that day on (``None`` appends a "no dated line" entry, so the undated
+    value applies again from that day). Days before it keep the line they
+    were graded at. A date on or before the last entry's ``from`` is refused:
+    that would rewrite a stretch already graded, which is a correction to
+    make explicitly with ``set_block_qualify_hr_max_history``. Without
+    ``effective_from``, a vault with a history refuses the call rather than
+    silently changing nothing. With ``effective_from`` and no history yet, the
+    history is created with that one entry and the undated value is left as
+    it is, so every earlier day keeps its line.
+    """
+    if effective_from is not None:
+        start = _checked_history([{"from": effective_from if isinstance(
+            effective_from, str) else effective_from.isoformat(),
+            "bpm": ceiling}])[0][0]
+        existing = block_qualify_hr_max_history(conn)
+        entries = list(existing or ())
+        if entries and start <= entries[-1][0]:
+            raise ValueError(
+                "a new block line takes effect after the last dated entry "
+                f"({entries[-1][0].isoformat()}); rewriting a graded stretch is "
+                "an explicit set_block_qualify_hr_max_history correction")
+        entries.append((start, None if ceiling is None else _checked_ceiling(ceiling)))
+        set_block_qualify_hr_max_history(conn, entries)
+        return
+    if _vault_meta_value(conn, BLOCK_QUALIFY_HR_MAX_HISTORY_KEY) is not None:
+        raise ValueError(
+            "this vault grades blocks by a dated block-line history: changing "
+            "the line is a new entry effective from a stated day "
+            "(set_block_qualify_hr_max(conn, bpm, effective_from=...)); the "
+            "undated value would decide no day on or after the first entry")
     if ceiling is None:
         conn.execute("DELETE FROM vault_meta WHERE key = 'block_qualify_hr_max'")
         return
-    try:
-        ceiling = float(ceiling)
-    except (TypeError, ValueError):
-        raise ValueError("block_qualify_hr_max must be a finite number") from None
-    if not math.isfinite(ceiling) or ceiling <= 0 or ceiling >= 300:
-        raise ValueError("block_qualify_hr_max must be a finite bpm ceiling")
+    ceiling = _checked_ceiling(ceiling)
     conn.execute(
         "INSERT INTO vault_meta (key, value) VALUES ('block_qualify_hr_max', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(ceiling),))
@@ -733,9 +771,26 @@ def set_block_qualify_hr_max(
 # ``from``. Each value is in force from its ``from`` (a local date, inclusive)
 # up to the day before the next entry's; the last one is open-ended. A day
 # before the first ``from`` is NOT covered: it reads the undated ceiling above
-# (or the engine default), never "no ceiling". An absent key is today's
-# behaviour exactly. The consumer supplies the values; the engine holds none.
+# (or the engine default), never "no ceiling". An entry whose ``bpm`` is
+# ``null`` is an explicit "no dated line from this day": its days read the
+# undated ceiling exactly as days before the first entry do, which is how a
+# plan with a gap between two dated lines is written down (``from`` alone
+# cannot end a stretch). An absent key is today's behaviour exactly. The
+# consumer supplies the values; the engine holds none.
 BLOCK_QUALIFY_HR_MAX_HISTORY_KEY = "block_qualify_hr_max_history"
+
+
+class BlockLineHistoryInvalid(ValueError):
+    """The stored block-line history does not validate (downstream #683).
+
+    Raised on READ. Grading every day at the undated ceiling instead would
+    re-grade the past silently, so a grader must not catch this and fall
+    back: it states that blocks cannot be graded. Everything that does not
+    depend on the line (``analysis.longest_block_minutes``) never reads it.
+    """
+
+
+_INVALID_HISTORY_LOGGED: set[str] = set()
 
 
 def _checked_ceiling(value) -> float:
@@ -748,7 +803,7 @@ def _checked_ceiling(value) -> float:
     return ceiling
 
 
-def _checked_history(entries) -> tuple[tuple[date, float], ...]:
+def _checked_history(entries) -> tuple[tuple[date, float | None], ...]:
     """Validate a block-line history; refuse rather than guess (downstream #683)."""
     if isinstance(entries, (str, bytes, dict)) or not isinstance(entries, Iterable):
         raise ValueError("block_qualify_hr_max_history must be a list of entries")
@@ -780,7 +835,7 @@ def _checked_history(entries) -> tuple[tuple[date, float], ...]:
             start = parsed
         if isinstance(bpm, bool):
             raise ValueError("block_qualify_hr_max must be a finite number")
-        out.append((start, _checked_ceiling(bpm)))
+        out.append((start, None if bpm is None else _checked_ceiling(bpm)))
     if not out:
         raise ValueError("block_qualify_hr_max_history needs at least one entry; "
                          "clear it with None")
@@ -794,28 +849,44 @@ def _checked_history(entries) -> tuple[tuple[date, float], ...]:
 
 def block_qualify_hr_max_history(
     conn: sqlite3.Connection,
-) -> tuple[tuple[date, float], ...] | None:
+) -> tuple[tuple[date, float | None], ...] | None:
     """The vault's dated block-line history as ``((from, bpm), ...)``, or ``None``.
 
-    ``None`` means none is declared. A stored value that does not validate
-    raises ``ValueError``: grading every day at the undated ceiling instead
-    would re-grade the past silently.
+    ``None`` means none is declared; a ``bpm`` of ``None`` is a "no dated
+    line" entry. A stored value that does not validate raises
+    ``BlockLineHistoryInvalid`` (a ``ValueError``): grading every day at the
+    undated ceiling instead would re-grade the past silently. The first such
+    read in a process is logged at ERROR with the vault key, never the
+    stored contents.
     """
     raw = _vault_meta_value(conn, BLOCK_QUALIFY_HR_MAX_HISTORY_KEY)
     if raw is None:
         return None
     try:
-        entries = json.loads(raw)
-    except ValueError:
-        raise ValueError("stored block_qualify_hr_max_history is not JSON") from None
-    return _checked_history(entries)
+        return _checked_history(json.loads(raw))
+    except ValueError as exc:
+        reason = ("is not JSON" if isinstance(exc, json.JSONDecodeError)
+                  else str(exc))
+        if BLOCK_QUALIFY_HR_MAX_HISTORY_KEY not in _INVALID_HISTORY_LOGGED:
+            _INVALID_HISTORY_LOGGED.add(BLOCK_QUALIFY_HR_MAX_HISTORY_KEY)
+            _log.error(
+                "vault_meta %r fails validation; blocks cannot be graded "
+                "until it is corrected (%s)",
+                BLOCK_QUALIFY_HR_MAX_HISTORY_KEY,
+                type(exc).__name__)
+        raise BlockLineHistoryInvalid(
+            f"stored {BLOCK_QUALIFY_HR_MAX_HISTORY_KEY} is invalid: {reason}"
+        ) from None
 
 
 def set_block_qualify_hr_max_history(conn: sqlite3.Connection, entries) -> None:
     """Declare (or, with ``None``, clear) the dated block-line history.
 
     ``entries`` is an iterable of ``{"from": "YYYY-MM-DD", "bpm": n}`` dicts or
-    ``(from, bpm)`` pairs, ``from`` strictly increasing. The undated ceiling
+    ``(from, bpm)`` pairs, ``from`` strictly increasing; ``bpm`` ``None``
+    states that no dated line is in force from that day. This is the one
+    writer of the key, and it validates: a value it would refuse is never
+    stored by the engine. The undated ceiling
     (``set_block_qualify_hr_max``) is left as it is: it still answers an
     undated read and every day before the first ``from``.
     """
@@ -830,6 +901,30 @@ def set_block_qualify_hr_max_history(conn: sqlite3.Connection, entries) -> None:
         "INSERT INTO vault_meta (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (BLOCK_QUALIFY_HR_MAX_HISTORY_KEY, value))
+
+
+def _carry_block_line_history(conn: sqlite3.Connection, raw: str) -> None:
+    """Carry a block-line history into a rebuilt vault (downstream #683).
+
+    A valid history goes through the validating writer. A stored one that
+    already fails validation is carried byte for byte and logged: a rebuild
+    must neither fail on a setting it only carries nor repair it into a
+    different grading (dropping it would grade every day at the undated
+    value). The rebuilt vault refuses to grade, exactly as the old one did.
+    """
+    try:
+        entries = json.loads(raw)
+        _checked_history(entries)
+    except ValueError:
+        _log.error("vault_meta %r fails validation; the rebuild carries it "
+                   "unchanged and blocks stay ungraded until it is corrected",
+                   BLOCK_QUALIFY_HR_MAX_HISTORY_KEY)
+        conn.execute(
+            "INSERT INTO vault_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (BLOCK_QUALIFY_HR_MAX_HISTORY_KEY, raw))
+        return
+    set_block_qualify_hr_max_history(conn, entries)
 
 
 def date_of_birth(conn: sqlite3.Connection) -> date | None:
@@ -2151,8 +2246,8 @@ def build_vault(
             set_block_qualify_hr_max(
                 target, float(existing_tuning["block_qualify_hr_max"]))
         if existing_tuning.get(BLOCK_QUALIFY_HR_MAX_HISTORY_KEY) is not None:
-            set_block_qualify_hr_max_history(
-                target, json.loads(existing_tuning[BLOCK_QUALIFY_HR_MAX_HISTORY_KEY]))
+            _carry_block_line_history(
+                target, existing_tuning[BLOCK_QUALIFY_HR_MAX_HISTORY_KEY])
         if history is not None:
             target.execute(
                 "INSERT OR REPLACE INTO vault_meta (key, value) "

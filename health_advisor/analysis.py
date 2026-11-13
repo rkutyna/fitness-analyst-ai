@@ -368,13 +368,26 @@ def block_ceiling_for_session(conn, start_utc: str, end_utc: str,
     no dated history takes the undated ceiling without resolving a date, so
     its figures are exactly what they were before the history existed.
     """
-    undated = mx.block_qualify_hr_max(conn)
-    history = V.block_qualify_hr_max_history(conn)
-    if history is None:
-        return undated
     if on is None:
+        if V.block_qualify_hr_max_history(conn) is None:
+            return mx.block_qualify_hr_max(conn)
         on = session_local_date(conn, start_utc, end_utc)
-    return mx.block_qualify_hr_max_in_force(history, undated, on)
+    return mx.block_qualify_hr_max(conn, on=on)
+
+
+def longest_block_minutes(conn, start_utc: str, end_utc: str,
+                          bridge: bool = True) -> float:
+    """The session's longest continuous block in minutes (``bridged_min``).
+
+    Block LENGTH does not depend on the qualification line, so this never
+    reads it: a reader that needs only the length (``derive``'s daily block
+    row) cannot be stopped by the line's dated history, valid or not
+    (downstream #683). The ceiling handed to the pure function is a
+    placeholder whose only effect is on ``qualified_min``, which is dropped.
+    """
+    return longest_block_from_buckets(
+        mx.bucket_series(conn, start_utc, end_utc), bridge=bridge,
+        hr_ceiling=mx.DEFAULT_BLOCK_QUALIFY_HR_MAX)["bridged_min"]
 
 
 def longest_block(conn, start_utc: str, end_utc: str, bridge: bool = True,

@@ -654,7 +654,13 @@ def block_qualify_hr_max_in_force(history, undated: float, on) -> float:
     in force is the last entry whose ``from`` is on or before ``on``. A day
     before the first ``from``, an absent history and an undated read
     (``on=None``) all take ``undated``: an uncovered day is graded by the
-    vault's undated ceiling, never by no ceiling.
+    vault's undated ceiling, never by no ceiling. So does a day covered by a
+    ``None`` entry (a gap between two dated lines).
+
+    This is the ONE resolution of the line: the engine's graders
+    (``block_qualify_hr_max``, ``analysis.block_ceiling_for_session``) and any
+    consumer that states or compares against the line for a day call it with
+    that day, never the undated value alone.
     """
     if not history or on is None:
         return undated
@@ -665,7 +671,9 @@ def block_qualify_hr_max_in_force(history, undated: float, on) -> float:
     for start, bpm in history:
         if start > day:
             break
-        value = bpm
+        # A ``None`` entry is "no dated line from here": the undated ceiling,
+        # exactly as before the first entry.
+        value = undated if bpm is None else bpm
     return value
 
 
@@ -675,7 +683,11 @@ def block_qualify_hr_max(conn, on=None) -> float:
     Undated (``on=None``) it is the vault ceiling, or
     DEFAULT_BLOCK_QUALIFY_HR_MAX when undeclared, exactly as before
     downstream #683. Dated, a declared ``vault.block_qualify_hr_max_history``
-    decides the days it covers (``block_qualify_hr_max_in_force``).
+    decides the days it covers (``block_qualify_hr_max_in_force``). Once a
+    history exists the undated value is only the fallback for uncovered
+    days, so anything that states "the line" for a day passes ``on``. A
+    stored history that fails validation raises
+    ``vault.BlockLineHistoryInvalid`` on a dated read.
     """
     from . import vault
 

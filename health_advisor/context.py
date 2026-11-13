@@ -79,6 +79,17 @@ class VaultVersionMismatch(RuntimeError):
     """
 
 
+def _declared_block_line_history(conn) -> list[dict] | str | None:
+    """The declared block-line history for ``settings()``; ``"invalid"`` if unreadable."""
+    try:
+        history = _vault.block_qualify_hr_max_history(conn)
+    except _vault.BlockLineHistoryInvalid:
+        return "invalid"
+    if history is None:
+        return None
+    return [{"from": start.isoformat(), "bpm": bpm} for start, bpm in history]
+
+
 @dataclass(frozen=True)
 class VaultContext:
     """One user's vault, for the duration of one session.
@@ -211,9 +222,19 @@ class VaultContext:
 
         `{"local_timezone": str|None, "unit_system": str|None,
           "units": dict|None, "workout_source_arbitration_from": str|None,
-          "block_qualify_hr_max": float|None}`. A value is None when the vault
-        has not declared
-        it -- there is no default applied here. Computation callers resolve
+          "block_qualify_hr_max": float|None,
+          "block_qualify_hr_max_history": list|str|None}`. A value is None when
+        the vault has not declared
+        it -- there is no default applied here.
+
+        ``block_qualify_hr_max`` is the vault's UNDATED block line, not "the
+        line": once ``block_qualify_hr_max_history`` is declared (downstream
+        #683, ``[{"from", "bpm"}]``, ``bpm`` null for "no dated line") the
+        undated value only answers days the history does not cover. The line
+        for a given day is ``metrics.block_qualify_hr_max(conn, on=day)``, the
+        resolution every grader uses. A stored history that fails validation
+        reads as the string ``"invalid"`` here, so the unit and zone lookups
+        that share this mapping keep working while grading refuses. Computation callers resolve
         their documented legacy or explicit setting. One
         process serves many vaults, so a module-level fallback would read as
         correct right up until the second vault declares something different,
@@ -227,6 +248,7 @@ class VaultContext:
             "local_timezone": None, "unit_system": None, "units": None,
             "workout_source_arbitration_from": None,
             "block_qualify_hr_max": None,
+            "block_qualify_hr_max_history": None,
         }
         if not self.db_path.exists():
             return blank
@@ -237,7 +259,8 @@ class VaultContext:
                     "units": _vault.units(conn),
                     "workout_source_arbitration_from":
                         _vault.workout_source_arbitration_from(conn),
-                    "block_qualify_hr_max": _vault.block_qualify_hr_max(conn)}
+                    "block_qualify_hr_max": _vault.block_qualify_hr_max(conn),
+                    "block_qualify_hr_max_history": _declared_block_line_history(conn)}
         finally:
             conn.close()
 

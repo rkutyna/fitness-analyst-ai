@@ -3604,13 +3604,18 @@ NOT_SYNCED_HR_NOTE = ("The heart rate for this session has not synced yet, so "
                       "its blocks cannot be graded.")
 
 
+BLOCK_LINE_INVALID_ERROR = (
+    "blocks cannot be graded: the vault's stored block-line history is invalid "
+    "and must be corrected; no block is judged against any other line")
+
+
 @tool
 @_clamps_dates("day")
 def get_block_structure(ctx: VaultContext, day: str) -> dict:
     """How long the user ran CONTINUOUSLY, and whether it was easy enough to count.
 
     This is the dial the impact ramp progresses on: the longest continuous jog
-    block at or below the vault-configured block-mean heart-rate ceiling.
+    block at or below the block-mean heart-rate ceiling in force that day.
     Weekly jog minutes is a consequence of session
     shape, not a target — six two-minute reps and one twelve-minute rep are the
     same number of minutes and are not the same training.
@@ -3660,6 +3665,11 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
         return {"error": err}
     conn = ctx.read_only()
     try:
+        try:
+            A.V.block_qualify_hr_max_history(conn)
+        except A.V.BlockLineHistoryInvalid:
+            # Downstream #683: never grade at the undated line instead.
+            return {"day": day, "error": BLOCK_LINE_INVALID_ERROR}
         active = db.workout_mark_condition(conn, "w")
         marked = db.workout_mark_condition(conn, "w", marked=True)
         rows = conn.execute(

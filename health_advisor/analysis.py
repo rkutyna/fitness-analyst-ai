@@ -403,11 +403,30 @@ def longest_block(conn, start_utc: str, end_utc: str, bridge: bool = True,
     (``block_ceiling_for_session``): a grading rule is read as of the graded
     day. ``on`` names that date when the caller already knows it; otherwise
     it is resolved from the window (``session_local_date``).
+
+    A stored dated history that fails validation leaves the block UNGRADED,
+    never graded at the undated ceiling: the structure (lengths, reps, mean
+    HRs) is returned, ``qualified_min`` and ``qualified_is_longest`` are
+    ``None`` and ``line`` is ``LINE_INVALID``. Like ``hr: "not_synced"``, a
+    ``None`` here then does not mean "too hard"; a grader states that the
+    block cannot be graded. Downstream #683.
     """
-    return longest_block_from_buckets(
-        mx.bucket_series(conn, start_utc, end_utc), bridge=bridge,
-        hr_ceiling=block_ceiling_for_session(conn, start_utc, end_utc, on),
-    )
+    buckets = mx.bucket_series(conn, start_utc, end_utc)
+    try:
+        ceiling = block_ceiling_for_session(conn, start_utc, end_utc, on)
+    except V.BlockLineHistoryInvalid:
+        out = longest_block_from_buckets(buckets, bridge=bridge,
+                                         hr_ceiling=mx.DEFAULT_BLOCK_QUALIFY_HR_MAX)
+        out["qualified_min"] = None
+        out["qualified_is_longest"] = None
+        out["line"] = LINE_INVALID
+        return out
+    return longest_block_from_buckets(buckets, bridge=bridge, hr_ceiling=ceiling)
+
+
+#: ``longest_block``'s ``line`` value when the stored block-line history is
+#: invalid and no block can be graded (downstream #683).
+LINE_INVALID = "invalid"
 
 
 IMPACT_WORKOUT_TYPES = ("running", "walking", "hiking")
@@ -749,6 +768,8 @@ def session_hr_scopes(conn, start_utc: str, end_utc: str,
     out["avg_hr_longest_block"] = block["avg_hr_longest_block"]
     out["longest_block_min"] = block["bridged_min"]
     out["qualified_block_min"] = block["qualified_min"]
+    if block.get("line") == LINE_INVALID:
+        out["block_line"] = LINE_INVALID
     return out
 
 

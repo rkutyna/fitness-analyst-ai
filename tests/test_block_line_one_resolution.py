@@ -217,10 +217,18 @@ def test_a_malformed_history_never_grades_at_the_undated_value(conn, tools):
     start, end = _one_run(conn, "2030-04-12", 143.0)
     _store_malformed(conn)
     conn.commit()
+    # Ungraded, never graded at the undated 145 (which 143 would pass).
+    for kwargs in ({}, {"on": "2030-04-12"}):
+        block = analysis.longest_block(conn, start, end, **kwargs)
+        assert block["qualified_min"] is None
+        assert block["qualified_is_longest"] is None
+        assert block["line"] == analysis.LINE_INVALID
+        assert block["bridged_min"] == 10.0
+    scopes = analysis.session_hr_scopes(conn, start, end)
+    assert scopes["qualified_block_min"] is None
+    assert scopes["block_line"] == analysis.LINE_INVALID
     with pytest.raises(vaultmod.BlockLineHistoryInvalid):
-        analysis.longest_block(conn, start, end)
-    with pytest.raises(vaultmod.BlockLineHistoryInvalid):
-        analysis.longest_block(conn, start, end, on="2030-04-12")
+        analysis.block_ceiling_for_session(conn, start, end)
     with pytest.raises(vaultmod.BlockLineHistoryInvalid):
         mx.block_qualify_hr_max(conn, on="2030-04-12")
     # Length is still measurable without the line.
@@ -279,3 +287,19 @@ def test_a_rebuild_carries_a_malformed_history_unchanged(tmp_path):
             vaultmod.block_qualify_hr_max_history(conn)
     finally:
         conn.close()
+
+
+def test_derive_never_reads_the_block_line(conn, monkeypatch):
+    """Not 'reads it and survives': derive's rows need no line, so it reads none."""
+    _one_run(conn, "2030-04-12", 144.0)
+    conn.commit()
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("derive read the block line")
+
+    monkeypatch.setattr(vaultmod, "block_qualify_hr_max_history", refuse)
+    monkeypatch.setattr(vaultmod, "block_qualify_hr_max", refuse)
+    derive.update_for_days(conn, ["2030-04-12"])
+    assert conn.execute("SELECT sum FROM daily_metrics WHERE metric = ? "
+                        "AND date = '2030-04-12'",
+                        (derive.BLOCK_METRIC,)).fetchone()[0] == 10.0

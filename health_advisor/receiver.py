@@ -997,14 +997,32 @@ _BACKFILL_SKIP_DETAIL = {
         "vault declares imported history (history_imported_through); a "
         "backfill is not written into it (#696)"),
     "backfill_inside_window": (
-        "day is inside the re-pull window; a live re-pull settles it, a "
-        "backfill does not (#696)"),
+        "day is inside the live catch-up (re-pull window minus its slack "
+        "day); a live re-pull settles it, a backfill does not (#696)"),
     "backfill_existing_skip": (
         "a daily total already exists for this day; a backfill never "
         "overwrites (#696)"),
     "backfill_not_settled": (
         "a backfill accepts settled totals only (#696)"),
 }
+
+
+# #696: the history lane refuses a day the client's LIVE catch-up still covers,
+# because a backfill row is written `settled` and a settled total is immutable
+# (#501 skips a later live re-pull of it): accepted inside the catch-up, an
+# early history statistic would freeze a day Apple is still revising, and the
+# fresher live total that follows would be dropped. That catch-up is the
+# re-pull window minus its slack day (see DAILY_TOTAL_REPULL_WINDOW_DAYS), so
+# the lane takes lag >= DAILY_TOTAL_REPULL_WINDOW_DAYS. Refusing the slack day
+# too left the day exactly that many days back covered by neither lane: the
+# live catch-up stops a day short of it and the history lane refused it, so it
+# kept a raw per-source sum (#696). The slack day is reached by the live lane
+# only through the reference client's zone-travel stamp, and then either
+# arrival order keeps Apple's total: live first, the backfill is an
+# existing-day skip; backfill first, the live re-pull is a settled skip.
+def _backfill_inside_live_catchup(row: dict) -> bool:
+    lag = db.daily_total_lag_days(row["queried_at"], row["local_date"])
+    return lag < DAILY_TOTAL_REPULL_WINDOW_DAYS
 
 
 # #696 E3: the reasons a backfill daily STATISTIC can be refused. A statistic
@@ -1020,7 +1038,7 @@ def _backfill_stat_skip_reason(conn, row: dict, history: str | None) -> str | No
     """The reason a backfill daily statistic is refused, or None when accepted."""
     if history is not None:
         return "backfill_history_vault"
-    if db.daily_total_lag_days(row["queried_at"], row["local_date"]) <= DAILY_TOTAL_REPULL_WINDOW_DAYS:
+    if _backfill_inside_live_catchup(row):
         return "backfill_inside_window"
     existing = conn.execute(
         "SELECT 1 FROM hk_daily_stats WHERE metric = ? AND local_date = ?",
@@ -1035,7 +1053,7 @@ def _backfill_skip_reason(conn, row: dict, history: str | None) -> str | None:
     """The reason a backfill point is refused, or None when it is accepted."""
     if history is not None:
         return "backfill_history_vault"
-    if db.daily_total_lag_days(row["queried_at"], row["local_date"]) <= DAILY_TOTAL_REPULL_WINDOW_DAYS:
+    if _backfill_inside_live_catchup(row):
         return "backfill_inside_window"
     existing = conn.execute(
         "SELECT 1 FROM hk_daily_totals WHERE metric = ? AND local_date = ?",

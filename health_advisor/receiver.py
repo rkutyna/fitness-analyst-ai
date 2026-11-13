@@ -1672,7 +1672,17 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
                     conn, writable_totals, batch_id=parsed["batch_id"])
             db.log_ingest_diagnostics(conn, diagnostic_rows)
             clock.lap("daily_totals")
-            dm = db.recompute_daily_metrics(conn, pairs=sorted(affected))
+            # A batch that touched no (metric, date) pair -- anchors only, an
+            # empty page, deletions of samples never stored -- has nothing to
+            # recompute and nothing to re-apply. It must not reach
+            # recompute_daily_metrics with an empty list: that reads as "no
+            # restriction" and re-applies every consolidated total and daily
+            # statistic in the vault, a write per stored day under this
+            # transaction's lock, every one a no-op (downstream #736). Every
+            # writer of hk_daily_totals adds its own pairs to `affected` above,
+            # so no total can be waiting on a sweep.
+            dm = (db.recompute_daily_metrics(conn, pairs=sorted(affected))
+                  if affected else 0)
 
             # Session attribution is a records concern, so it runs after the
             # rows land, then recompute both the old and new dates.

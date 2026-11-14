@@ -3298,7 +3298,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     _note_drafts(verification, scan)
     interpolated = fact_template.interpolate_template(
         template, facts, advice_quantities=advice_quantities,
-        plan_lines=plan_lines)
+        plan_lines=plan_lines() if scan.get("plan_lines_in_force") else ())
     if interpolated is not None:
         interpolated = _strip_empty_paragraphs(interpolated)
     rendered_text = interpolated if interpolated is not None else template
@@ -3453,7 +3453,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     _note_drafts(retry_verification, retry_scan)
     retry_interpolated = fact_template.interpolate_template(
         retry_template, facts, advice_quantities=retry_advice_quantities,
-        plan_lines=plan_lines)
+        plan_lines=plan_lines() if retry_scan.get("plan_lines_in_force") else ())
     if retry_interpolated is not None:
         retry_interpolated = _strip_empty_paragraphs(retry_interpolated)
     retry_rendered_text = (retry_interpolated

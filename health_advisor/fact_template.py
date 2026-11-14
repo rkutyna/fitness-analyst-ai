@@ -3618,10 +3618,10 @@ def interpolate_template(template: str, facts: dict[str, dict], *,
     Advice spans are model-authored prose already surrounded by ordinary
     template text on both sides, so they are left exactly as written.
     """
-    plan_lines = _lines_for(template, plan_lines)
     scan = scan_template(template, facts, plan_lines=plan_lines)
     if not scan["ok"]:
         return None
+    plan_lines = _lines_for(template, plan_lines)
     if advice_quantities is not None:
         advice_quantities.extend(scan["advice_quantities"])
 

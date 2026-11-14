@@ -683,3 +683,18 @@ def test_a_fetched_day_is_read_from_the_facts_not_the_host(
     result, _ = _run(monkeypatch, vault, tmp_path, entries, ["ack", bad, bad])
     assert result["mode"] == "fallback"
     assert SOURCE_CALLS == []
+
+
+def test_a_dose_the_base_rule_refuses_keeps_its_verdict_and_reads_nothing(
+        vault, tmp_path, monkeypatch):
+    """No plan in the facts and no strength word in the question: the base
+    rule already refuses the typed count, so its verdict and reason stand and
+    the lines are never read."""
+    bad = "Do four sets of ten squats tonight."
+    result, prompts = _run(monkeypatch, vault, tmp_path, MATRIX_ENTRIES,
+                           ["ack", bad, bad],
+                           question="How did I sleep last week?")
+    assert result["mode"] == "fallback"
+    assert result["verification"]["reason"] == ft.NUMBER_WORD_REASON
+    assert SOURCE_CALLS == []
+    assert "PLAN LINES" not in prompts[2]

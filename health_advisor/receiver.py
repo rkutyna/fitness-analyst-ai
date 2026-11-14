@@ -55,6 +55,7 @@ import threading
 import time
 import uuid
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from urllib.parse import quote
 from pathlib import Path
 
@@ -741,6 +742,19 @@ def _corpus_status(corpus_path: str | None) -> dict:
     return {"corpus_configured": True, "corpus_version": version}
 
 
+# What this server accepts that an older one does not, as short stable tokens
+# on /health:
+#   history_backfill_slack_day -- the history-backfill lane accepts a daily
+#     total or statistic exactly DAILY_TOTAL_REPULL_WINDOW_DAYS before the
+#     pull (an older server refuses that day), so a client may end its history
+#     backfill one day later.
+#   history_waiting_hold -- /v1/ingest takes an optional `history_waiting`
+#     list and keeps the first-history compaction hold while it names types
+#     still owed (an older server's strict parser refuses the unknown field
+#     with 400, so a client sends it only when it sees this token).
+CAPABILITIES = ("history_backfill_slack_day", "history_waiting_hold")
+
+
 def _health(ctx, corpus_path: str | None = None):
     _refresh_file_secret()
     conn = ctx.read_only()
@@ -780,6 +794,10 @@ def _health(ctx, corpus_path: str | None = None):
             # change can still see that the server was upgraded. Public
             # already: the engine's source is published; no path or host.
             "engine_build": build_info.ENGINE_BUILD,
+            # Explicit, additive capability tokens: a client gates a feature
+            # on its token being present, never on parsing engine_build, and
+            # an older client ignores the list. Tokens are only ever added.
+            "capabilities": list(CAPABILITIES),
             "openrouter_api_key_source": llm.OPENROUTER_API_KEY_SOURCE,
             **_corpus_status(corpus_path)}
     if payload["workout_elevation_supported"]:
@@ -1229,6 +1247,9 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
     # #696 E2: a backfill batch is filtered point by point (below) instead of
     # by the whole-batch guards; `parsed` only ever carries daily totals here.
     is_backfill = parsed["history_backfill"]
+    # The optional history_waiting signal's answer; stays None (and the
+    # response carries no history_hold key) when the client sent no signal.
+    history_hold: dict | None = None
     backfill_rows: list[dict] = []
     backfill_skips = {reason: 0 for reason in BACKFILL_SKIP_REASONS}
     backfill_stat_rows: list[dict] = []
@@ -1456,6 +1477,9 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
             # records" means before this batch.
             if parsed["records"]:
                 vault.mark_initial_history_started(conn, db.utcnow_iso())
+            if parsed["history_waiting"] is not None:
+                history_hold = _record_history_waiting(
+                    conn, parsed["history_waiting"])
             compacted_through = vault.frozen_through(conn)
 
             # A tombstone is durable before the add filter is evaluated. A
@@ -1962,10 +1986,38 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
             "routes_empty": routes_empty,
             "routes_deleted": routes_deleted,
         })
+    if history_hold is not None:
+        response["history_hold"] = history_hold
     if refused_samples or refused_deletions:
         return _compacted_refusal(response, compacted_through,
                                   refused_samples, refused_deletions)
     return JSONResponse(response)
+
+
+def _record_history_waiting(conn, signal: dict) -> dict:
+    """Apply a batch's history_waiting signal to the vault's compaction hold.
+
+    Only types whose samples compaction can freeze (a metric outside
+    ``vault.VAULT_RAW_SERIES``) count as waiting: workouts, routes and the
+    always-raw series are never frozen, so waiting on them needs no hold. A
+    malformed signal is ignored whole. The answer names the hold state and,
+    while the hold is active, when it ends if nothing changes. It carries no
+    type names and no dates from the client.
+    """
+    now = datetime.now(timezone.utc)
+    if not signal["valid"]:
+        state = vault.initial_history_hold(conn, now)
+        answer = {"state": state, "recorded": False, "reason": "malformed"}
+    else:
+        holdable = [name for name in signal["types"]
+                    if hk_parse.type_metrics(name) - vault.VAULT_RAW_SERIES]
+        state = vault.record_history_waiting(conn, now, bool(holdable))
+        answer = {"state": state,
+                  "recorded": state in vault.HISTORY_HOLD_ACTIVE,
+                  "waiting_types": len(holdable),
+                  "ignored_types": signal["ignored"]}
+    answer["until"] = vault.initial_history_hold_until(conn, now)
+    return answer
 
 
 def _compacted_refusal(response: dict, through: str, samples: list[dict],

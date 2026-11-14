@@ -506,17 +506,91 @@ def set_initial_history_complete(conn: sqlite3.Connection, now_iso: str) -> None
 
 def initial_history_pending(conn: sqlite3.Connection, now: datetime) -> bool:
     """True while a started first history load is neither complete nor expired."""
+    return initial_history_hold(conn, now) in HISTORY_HOLD_ACTIVE
+
+
+# A client that still owes history types after the 14-day hold (a type it
+# backs off from, retried about once a day, or a slow load) would otherwise see
+# compaction freeze those days, and every non-allowlisted point it sends later
+# for them is refused. While the client reports such types on its ingest
+# batches, the hold continues -- but never past this many days from the hold's
+# start, so a client that reports "waiting" forever cannot switch compaction
+# off. Equal to the raw window: the vault never keeps a first load's transient
+# raw rows longer than it keeps any day's.
+INITIAL_HISTORY_HOLD_CEILING_DAYS = 30
+HISTORY_HOLD_ACTIVE = frozenset({"held", "extended"})
+
+
+def _parse_utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def initial_history_hold(conn: sqlite3.Connection, now: datetime) -> str:
+    """The state of this vault's first-history compaction hold at ``now``.
+
+    ``none``: no hold was ever started (a vault that held history before the
+    hold existed). ``complete``: the client said its history load is done.
+    ``held``: inside the first ``INITIAL_HISTORY_HOLD_DAYS``. ``extended``:
+    past them, with a client still reporting history types waiting, and inside
+    ``INITIAL_HISTORY_HOLD_CEILING_DAYS``. ``lapsed``: past the hold with
+    nothing reported waiting. ``ceiling_passed``: still reported waiting at
+    the ceiling. Only ``held`` and ``extended`` stop compaction.
+    """
     started = _vault_meta_value(conn, "initial_history_started_at")
     if started is None:
-        return False
+        return "none"
     if _vault_meta_value(conn, "initial_history_complete") is not None:
-        return False
-    started_at = datetime.fromisoformat(started.replace("Z", "+00:00"))
-    if started_at.tzinfo is None:
-        started_at = started_at.replace(tzinfo=timezone.utc)
+        return "complete"
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    return now - started_at < timedelta(days=INITIAL_HISTORY_HOLD_DAYS)
+    age = now - _parse_utc(started)
+    if age < timedelta(days=INITIAL_HISTORY_HOLD_DAYS):
+        return "held"
+    if _vault_meta_value(conn, "history_waiting_reported_at") is None:
+        return "lapsed"
+    if age < timedelta(days=INITIAL_HISTORY_HOLD_CEILING_DAYS):
+        return "extended"
+    return "ceiling_passed"
+
+
+def initial_history_hold_until(conn: sqlite3.Connection,
+                               now: datetime) -> str | None:
+    """When the hold ends if nothing changes; None when it is not active."""
+    if initial_history_hold(conn, now) not in HISTORY_HOLD_ACTIVE:
+        return None
+    started = _parse_utc(_vault_meta_value(conn, "initial_history_started_at"))
+    waiting = _vault_meta_value(conn, "history_waiting_reported_at") is not None
+    days = (INITIAL_HISTORY_HOLD_CEILING_DAYS if waiting
+            else INITIAL_HISTORY_HOLD_DAYS)
+    return (started + timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def record_history_waiting(conn: sqlite3.Connection, now: datetime,
+                           waiting: bool) -> str:
+    """Record a client's report that history types are (or are not) waiting.
+
+    Only an ACTIVE hold takes the report: a vault with no hold, a completed
+    load, a lapsed hold or one past its ceiling is left exactly as it was, so a
+    report can never start or revive a hold, or lengthen one past the ceiling.
+    ``waiting`` True keeps the hold going past ``INITIAL_HISTORY_HOLD_DAYS``
+    (up to the ceiling); False withdraws that, and the plain 14-day rule
+    applies again. The time recorded is the server's, never the client's.
+    Returns the hold state after the report. Caller owns the transaction.
+    """
+    state = initial_history_hold(conn, now)
+    if state not in HISTORY_HOLD_ACTIVE:
+        return state
+    if waiting:
+        conn.execute(
+            "INSERT INTO vault_meta (key, value) "
+            "VALUES ('history_waiting_reported_at', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (now.astimezone(timezone.utc).isoformat(timespec="seconds"),))
+    else:
+        conn.execute(
+            "DELETE FROM vault_meta WHERE key = 'history_waiting_reported_at'")
+    return initial_history_hold(conn, now)
 
 
 def _vault_meta_value(conn: sqlite3.Connection, key: str) -> str | None:
@@ -914,16 +988,37 @@ def run_compaction(
     try:
         # #701: a fresh vault's first history load is still arriving. Skip
         # before any write, so the watermark cannot move past days not yet sent.
-        if initial_history_pending(conn, datetime.now(timezone.utc)):
-            return {"status": "skipped", "reason": "initial_history_pending",
-                    "initial_history_started_at": _vault_meta_value(
-                        conn, "initial_history_started_at"),
-                    "compacted_through": None, "deleted": {}, "vacuumed": False}
+        hold = initial_history_hold(conn, datetime.now(timezone.utc))
+        if hold in HISTORY_HOLD_ACTIVE:
+            skipped = {"status": "skipped", "reason": "initial_history_pending",
+                       "initial_history_started_at": _vault_meta_value(
+                           conn, "initial_history_started_at"),
+                       "compacted_through": None, "deleted": {},
+                       "vacuumed": False}
+            if hold == "extended":
+                # Only an extension adds a key: a plain hold's report is as
+                # it was.
+                skipped["history_hold"] = "extended"
+            return skipped
         if not dry_run:
             db.init_db(conn)
             conn.commit()
         if not is_vault(conn):
             raise ValueError("compaction requires a declared vault")
+        ceiling_passed = hold == "ceiling_passed"
+        if ceiling_passed and not dry_run:
+            # The client still reported history waiting when the ceiling came:
+            # compaction proceeds by the ordinary rule. Logged once (the report
+            # is withdrawn, so the hold reads as lapsed from here on), with
+            # nothing but the hold's start and the ceiling in it.
+            conn.execute("DELETE FROM vault_meta "
+                         "WHERE key = 'history_waiting_reported_at'")
+            db.log_ingest(
+                conn, "vault", "history_hold", 0, 0,
+                "ceiling_passed started_at="
+                f"{_vault_meta_value(conn, 'initial_history_started_at')} "
+                f"ceiling_days={INITIAL_HISTORY_HOLD_CEILING_DAYS}")
+            conn.commit()
         synced = last_sync_date(conn, today=today)
         if through is None:
             if window_days < floor:
@@ -948,6 +1043,8 @@ def run_compaction(
             "through": through, "previous": before["compacted_through"],
             "dry_run": dry_run,
         }
+        if ceiling_passed:
+            report["history_hold"] = "ceiling_passed"
         if dry_run:
             placeholders = ",".join("?" * len(VAULT_RAW_SERIES))
             report["would_delete"] = conn.execute(

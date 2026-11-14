@@ -37,6 +37,7 @@ _TOP_FIELDS = frozenset({
     "workout_context",
     "characteristics",
     "history_backfill",
+    "history_waiting",
 })
 # #696 E2: a history_backfill batch carries only daily totals. Every other
 # content section (the envelope's required lists included) must be empty.
@@ -113,6 +114,15 @@ DAILY_STAT_METRICS = {
     "heart_rate_variability": "average",
     "resting_heart_rate": "most_recent",
 }
+
+
+# The optional `history_waiting` list: HealthKit type identifiers whose history
+# the client still owes. Bounded, so a hostile or broken client cannot make the
+# server walk an unbounded list; a list over the bound, or one that is not a
+# list of short strings, is IGNORED (reported back, nothing recorded) rather
+# than refused, so the batch's data still lands.
+HISTORY_WAITING_MAX_TYPES = 64
+HISTORY_WAITING_MAX_CHARS = 128
 
 
 class PayloadError(ValueError):
@@ -224,6 +234,39 @@ def _type_info(type_identifier: str, category_value: Any):
     if type_identifier in nz.HK_CATEGORY:
         return "category", [nz.HK_CATEGORY[type_identifier]["metric"]]
     return None, None
+
+
+def type_metrics(type_identifier: str) -> frozenset[str]:
+    """Every canonical metric samples of this HealthKit type can be stored as.
+
+    Empty for a type this server cannot persist as samples (workouts, routes,
+    anything unknown).
+    """
+    if type_identifier == nz.HK_SLEEP_TYPE_IDENTIFIER:
+        return frozenset(metric for metrics in nz.SLEEP_VALUE_MAP.values()
+                         if metrics for metric in metrics)
+    _, metrics = _type_info(type_identifier, None)
+    return frozenset(metrics or ())
+
+
+def _parse_history_waiting(envelope: dict) -> dict | None:
+    """The optional history_waiting signal; None when the key is absent.
+
+    ``valid`` False means the value was malformed or over the bounds and is
+    ignored whole. Otherwise ``types`` holds the distinct identifiers this
+    server can persist as samples, and ``ignored`` counts the rest.
+    """
+    if "history_waiting" not in envelope:
+        return None
+    wire = envelope["history_waiting"]
+    if (not isinstance(wire, list) or len(wire) > HISTORY_WAITING_MAX_TYPES
+            or not all(isinstance(item, str)
+                       and 0 < len(item) <= HISTORY_WAITING_MAX_CHARS
+                       for item in wire)):
+        return {"valid": False, "types": [], "ignored": 0}
+    known = sorted({item for item in wire if _anchor_type_supported(item)})
+    return {"valid": True, "types": known,
+            "ignored": len(set(wire)) - len(known)}
 
 
 def _anchor_type_supported(type_identifier: str) -> bool:
@@ -1152,6 +1195,7 @@ def parse_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "daily_total_dates": daily_total_dates,
         "daily_stats": daily_stats,
         "history_backfill": history_backfill,
+        "history_waiting": _parse_history_waiting(envelope),
         "workout_routes": parsed_routes,
         "route_dates": route_dates,
         "routes_present": routes_present,

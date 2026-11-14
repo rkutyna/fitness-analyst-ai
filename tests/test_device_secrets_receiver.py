@@ -310,18 +310,33 @@ def test_t4_unsigned_requests_never_select_a_device_secret(make_app, store):
 # ---------------------------------------------------------------------- T5
 
 
+def _dash_leading_phone() -> Phone:
+    """A key whose kid starts with '-' (about one in 64), which argparse
+    would read as an option if the CLI call did not pass ``--`` first."""
+    for _ in range(5000):
+        phone = Phone()
+        if phone.kid.startswith("-"):
+            return phone
+    raise AssertionError("no dash-leading kid in 5000 keys")
+
+
+@pytest.mark.parametrize("dash_kid", [False, True], ids=["any-kid", "dash-kid"])
 def test_t5_revocation_refuses_signed_and_unsigned_in_required(
-        make_app, store, registry_path):
+        make_app, store, registry_path, dash_kid):
     """Mutation: resolve the per-device secret from a raw header-supplied
     kid instead of the kid ``device_auth.authenticate`` actually verified
     (which itself checks revocation) -- a revoked phone's signed request
-    would then still be admitted instead of refused ``device_revoked``."""
+    would then still be admitted instead of refused ``device_revoked``.
+    The dash-kid case runs every time the one key in 64 whose kid starts
+    with '-' (drop the ``--`` -> argparse exits 2: red)."""
     app = make_app(device_mode="required")
     with TestClient(app) as client:
-        phone, secret = _pair_and_get_secret(client, store)
+        phone, secret = _pair_and_get_secret(
+            client, store, _dash_leading_phone() if dash_kid else None)
+        assert phone.kid.startswith("-") or not dash_kid
         assert _signed_get(client, phone, secret).status_code == 200
         assert device_auth.main(
-            ["--registry", str(registry_path), "revoke", phone.kid]) == 0
+            ["--registry", str(registry_path), "revoke", "--", phone.kid]) == 0
         signed_after = _signed_get(client, phone, secret)
         unsigned_after = client.get(
             "/v1/conversation", headers={"x-health-secret": _token(secret)})

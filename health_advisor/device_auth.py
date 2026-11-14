@@ -838,7 +838,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="print every enrolled key, one per line")
     revoke = sub.add_parser("revoke", help="revoke one key; other devices are unaffected")
-    revoke.add_argument("kid")
+    revoke.add_argument("kid", help="pass after --, as revoke -- K: a kid can "
+                                    "start with '-'")
     venrol = sub.add_parser(
         "verify-enrol",
         help=f"create (or reuse) a host key file, mode 600, and enrol it as a "

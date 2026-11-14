@@ -2857,9 +2857,14 @@ def apply_consolidated_totals(
     `avg * count != sum`, and analysis._worn_rows must not read `count` as a
     wear-density signal (D19 §Q2).
 
-    `pairs` restricts the update to those (metric, local_date) tuples. None —
-    and an empty sequence, which states no restriction — means every row in
-    `hk_daily_totals`. Idempotent: running it twice writes the same values.
+    `pairs` restricts the update to those (metric, local_date) tuples, and the
+    work with it: each pair is one primary-key lookup, so a call naming K pairs
+    costs K lookups however many days of totals the vault holds (downstream
+    #736). None — and an empty sequence, which states no restriction — means
+    every row in `hk_daily_totals`, which is the full application a rebuild or
+    a repair needs and an ingest batch never does: the receiver does not call
+    recompute at all for a batch that touched no pair. Idempotent: running it
+    twice writes the same values.
 
     Returns the number of daily_metrics rows written. Guarded on the table's
     existence the way `_arbitration` guards on `workouts`, so a database that
@@ -2867,21 +2872,25 @@ def apply_consolidated_totals(
     """
     if not has_table(conn, "hk_daily_totals"):
         return 0
-    # `pairs` is filtered in Python rather than bound into an IN list: it is
-    # caller-sized (an ingest batch's whole affected set) and SQLite's bind limit
-    # differs between the development Mac and the deployment host, so a query
-    # that scales its binds passes here and breaks in production.
-    # hk_daily_totals is small — one row per metric per day — so the full scan
-    # costs nothing.
-    wanted = {(m, d) for m, d in pairs} if pairs else None
+    # `pairs` is looked up one pair at a time rather than bound into an IN
+    # list: it is caller-sized (an ingest batch's whole affected set) and
+    # SQLite's bind limit differs between the development Mac and the
+    # deployment host, so a query that scales its binds passes here and breaks
+    # in production. Nor is the table scanned and filtered in Python, as it
+    # once was: it grows by a row per metric per day, so a scan made every
+    # batch's cost proportional to the vault's history (downstream #736).
+    select = "SELECT metric, local_date, value, unit FROM hk_daily_totals"
+    if pairs:
+        rows = [r for m, d in sorted({(m, d) for m, d in pairs})
+                for r in conn.execute(
+                    select + " WHERE metric = ? AND local_date = ?",
+                    (m, d)).fetchall()]
+    else:
+        rows = conn.execute(select).fetchall()
     written = 0
-    for row in conn.execute(
-            "SELECT metric, local_date, value, unit FROM hk_daily_totals"
-    ).fetchall():
+    for row in rows:
         metric, day, value, unit = (row["metric"], row["local_date"],
                                     row["value"], row["unit"])
-        if wanted is not None and (metric, day) not in wanted:
-            continue
         updated = conn.execute(
             "UPDATE daily_metrics SET sum = ?, unit = ?, "
             "source_kind = 'apple_consolidated' WHERE metric = ? AND date = ?",

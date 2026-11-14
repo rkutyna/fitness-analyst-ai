@@ -752,7 +752,13 @@ def _corpus_status(corpus_path: str | None) -> dict:
 #     list and keeps the first-history compaction hold while it names types
 #     still owed (an older server's strict parser refuses the unknown field
 #     with 400, so a client sends it only when it sees this token).
-CAPABILITIES = ("history_backfill_slack_day", "history_waiting_hold")
+#   plan_line_drafts -- the ask path takes host hooks for structured plan
+#     lines and the draft slot (fact_template.register_plan_lines_source,
+#     register_draft_policy, register_structured_line_reader,
+#     register_draft_vocabulary); a host registers them only when it sees this
+#     token, and can say so in one sentence on an older engine.
+CAPABILITIES = ("history_backfill_slack_day", "history_waiting_hold",
+                "plan_line_drafts")
 
 
 def _health(ctx, corpus_path: str | None = None):

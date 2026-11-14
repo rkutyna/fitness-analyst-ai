@@ -428,7 +428,8 @@ def test_health_lists_the_capability_tokens(vault, monkeypatch):
     monkeypatch.setattr(receiver, "SHARED_SECRET", SECRET)
     with TestClient(receiver.create_app(vault)) as client:
         caps = client.get("/health").json()["capabilities"]
-    assert caps == ["history_backfill_slack_day", "history_waiting_hold"]
+    assert caps == ["history_backfill_slack_day", "history_waiting_hold",
+                    "plan_line_drafts"]
     assert all(isinstance(t, str) and t.isascii() and len(t) <= 40
                for t in caps)
 

@@ -589,8 +589,8 @@ def test_the_prompt_with_lines_adds_only_the_guidance_and_status(
 
 
 def test_the_engine_declares_the_capability_and_its_api_exists():
-    import health_advisor
-    assert "plan_line_drafts" in health_advisor.CAPABILITIES
+    from health_advisor import receiver
+    assert "plan_line_drafts" in receiver.CAPABILITIES
     for name in ("register_plan_lines_source", "register_draft_policy",
                  "PLAN_LINE_FIGURE_REASON", "DRAFT_SUGGESTION_MARK",
                  "PLAN_DOSE_STATUS_SENTENCE"):
@@ -775,3 +775,16 @@ def test_a_named_but_undosed_line_binds_drafts_not_figures():
     # No dosed line: the figure rule stays the base one.
     assert scan("Try three sets of ten single-leg calf raises.",
                 plan_lines=named)["ok"]
+
+
+def test_unfetched_lines_refuse_only_the_sets_and_reps_of_a_mixed_answer():
+    """Rule 2 inside the refusal: with the lines in force only through today
+    or tomorrow, the refused figures (which the repair names) are the
+    sets-and-reps; the rest interval in the same answer is not counted as a
+    dose. Fetched, it is."""
+    question = "How did today go?"
+    template = "Do three sets of ten, then hold a plank for forty-five seconds."
+    assert scan(template, plan_lines=_lazy(False),
+                question=question)["unbacked_numbers"] == ["three", "ten"]
+    assert scan(template, plan_lines=_lazy(True),
+                question=question)["unbacked_numbers"] == ["three", "ten", "forty"]

@@ -14,6 +14,7 @@ Every plan below is invented.
 from __future__ import annotations
 
 import hashlib
+import json
 
 import pytest
 
@@ -87,17 +88,31 @@ def toy_policy(exercise, sets, reps, hold, lines):
     return f"{dose} {name}", ""
 
 
+SOURCE_CALLS: list[tuple] = []
+
+
 def toy_source(ctx, dates):
+    SOURCE_CALLS.append(tuple(dates))
     return [line for day in dates for line in STRUCTURED.get(day, [])]
+
+
+DISPLAYS = {line["display"]: line["exercise"] for line in LINES}
+
+
+def toy_reader(text):
+    return [(DISPLAYS[text], text)] if text in DISPLAYS else []
 
 
 @pytest.fixture(autouse=True)
 def hooks():
+    SOURCE_CALLS.clear()
     ft.register_draft_policy(toy_policy)
     ft.register_plan_lines_source(toy_source)
+    ft.register_structured_line_reader(toy_reader)
     yield
     ft.register_draft_policy(None)
     ft.register_plan_lines_source(None)
+    ft.register_structured_line_reader(None)
 
 
 def scan(template, plan_lines=LINES, facts=FACTS, question=QUESTION):
@@ -128,6 +143,7 @@ def test_a_fetch_of_another_day_still_brings_today_s_lines():
 def test_no_source_or_no_structured_line_means_nothing_in_force():
     assert ft.structured_plan_lines(None, {}, "2026-05-01") == ()
     ft.register_plan_lines_source(None)
+    ft.register_structured_line_reader(None)
     assert ft.structured_plan_lines(None, FACTS, TUE) == ()
 
 
@@ -244,12 +260,28 @@ QUESTION_ECHOES = [
     ("Can I do 4 sets of goblet squats today instead of 3?",
      f"Yes, four sets is fine instead of {SQUAT_LINE}."),
     ("Should I do 3 sets or 4 today?", "Do four sets today."),
+    ("I have two hours, what should I do?", f"{SQUAT_LINE}, then two more sets."),
+    ("Can I lift 30 pounds today?", "Yes, thirty pounds is fine."),
+]
+
+
+# A figure the dose classifier does not type (no sets/reps/rounds/seconds/
+# load word beside it) is judged as on the base engine: the question's own
+# number still backs it. A stated limit (review round 2, rule 1).
+@pytest.mark.parametrize("question,template", [
     ("What's on for the 15th?",
      f"{SQUAT_LINE}, and take the last set to fifteen."),
-    ("I have two hours, what should I do?", f"{SQUAT_LINE}, then two more sets."),
     ("I only have twenty minutes, what should I do?",
      f"Do {SQUAT_LINE}, then twenty push-ups."),
-]
+    ("How did I sleep over the last two weeks?",
+     f"Over the last two weeks I can only see your plan day, {TUE_DAY}."),
+])
+def test_a_figure_that_is_not_a_dose_is_judged_as_before(question, template):
+    asked = []
+    lazy = scan(template, plan_lines=lambda: asked.append(1) or LINES,
+                question=question)
+    assert lazy == scan(template, plan_lines=(), question=question)
+    assert lazy["ok"] and asked == []
 
 
 @pytest.mark.parametrize("question,template", QUESTION_ECHOES)
@@ -289,7 +321,7 @@ def test_an_accepted_draft_inside_a_sentence_carries_the_mark():
     assert result["ok"], result
     assert result["drafts"] == [{"slot": DRAFT_OK[1:-1],
                                  "text": "2 × 15 glute bridge"}]
-    assert result["advice_quantities"] == ["2 × 15 glute bridge"]
+    assert result["advice_quantities"] == []
     assert render(template) == (
         "After 3 × 10 goblet squat (25 lb), finish with 2 × 15 glute bridge "
         f"({MARK}) today.")
@@ -451,9 +483,9 @@ def test_the_wrong_count_goes_to_repair_then_a_fallback_naming_the_plan(
     assert result["mode"] == "fallback"
     assert result["verification"]["reason"] == ft.PLAN_LINE_FIGURE_REASON
     assert result["text"] == (
-        "I can't change the sets or reps your plan gives in a chat answer. "
         "Your plan for Tuesday, April 7: 3 × 10 goblet squat (25 lb); 3 × 8 "
-        "push-up. " + ft.PLAN_DOSE_STATUS_SENTENCE)
+        "push-up. I can't change the sets, reps or weights of sessions "
+        "already in your plan from this chat.")
     assert "PLAN LINES" in prompts[1] and ft.PLAN_DOSE_STATUS_KEY in prompts[1]
     repair = prompts[2]
     assert "'four sets of ten'" in repair and "cite its line key" in repair
@@ -489,8 +521,8 @@ def test_a_line_answer_with_a_draft_is_narrated(vault, tmp_path, monkeypatch):
         "On Tuesday, April 7, start with 3 × 10 goblet squat (25 lb). A "
         "suggestion, not in your plan: 2 × 15 glute bridge.")
     assert result["verification"]["drafts"] == ["2 × 15 glute bridge"]
-    assert result["verification"]["advice_quantities"] == [
-        "2 × 15 glute bridge"]
+    # Drafts never feed "add to my week": that flow re-types doses by model.
+    assert result["verification"]["advice_quantities"] == []
     assert not steering.leak(result["text"])
 
 
@@ -542,7 +574,7 @@ def test_the_prompt_without_structured_lines_is_byte_identical(
 # dose-status fact and one guidance block. Pinned so a later edit is
 # deliberate.
 LINE_PROMPT_SHA256 = (
-    "651b287babe8b1935211843b176bed110bc687db1af43b6dcd90cfb365bd8e29")
+    "6446d25d058e4e76592d06c818a4235a0ee8b9285529abcd5dfe1db9d4ba9c26")
 
 
 def test_the_prompt_with_lines_adds_only_the_guidance_and_status(
@@ -579,3 +611,75 @@ def test_the_host_vocabulary_is_listed_in_the_guidance_only():
             assert "NAME must be one of" not in ft.plan_lines_guidance(FACTS, LINES)
     finally:
         ft.register_draft_vocabulary(None)
+
+
+# --- an answer with no dose is untouched (review round 2, rule 1) ---------------
+#
+# Five non-dose questions, answered as a model would, on a lifting day, the
+# day before one and a rest day, with the host's source registered (it knows
+# Tuesday's and Thursday's lines). Verdict, text and narration-prompt bytes are
+# the base engine's (measured on its export, same ledger and answers), and the
+# host's source is never asked: no plan is read for a no-dose answer.
+MATRIX_ENTRIES = [
+    {"id": "summary/sleep", "label": "Average sleep over the last two weeks", "value": "7 h 26 min"},
+    {"id": "summary/steps", "label": "Steps yesterday", "value": "8,412"},
+    {"id": "summary/race", "label": "Days until the race", "value": "12 days"},
+]
+MATRIX = [
+    ("sleep", "How did I sleep over the last two weeks?",
+     "Over the last two weeks you averaged {pub:summary/sleep} a night."),
+    ("steps", "How many steps did I take yesterday?",
+     "Yesterday you took {pub:summary/steps} steps."),
+    ("until", "How many days until my race?", "Your race is {pub:summary/race} away."),
+    ("interval", "Can I add intervals to my run this week?",
+     "Yes: {advice: 6 × 1 min hard with 2 min easy jogging} on your easy day."),
+    ("own_numbers", "Is 3 or 4 runs a week better for me?",
+     "Three runs a week suits you for now, as your steps show: {pub:summary/steps}."),
+]
+
+BASE_MATRIX = json.loads('{"sleep": {"mode": "narration", "reason": "", "text": "Over the last two weeks you averaged 7 h 26 min a night.", "sha": ["2d0908383cc2c53eb671bcb03f59f889e21e630a5d8410f3c70d75ec7514e8bc"]}, "steps": {"mode": "narration", "reason": "", "text": "Yesterday you took 8,412 steps.", "sha": ["e55d5df5aec67f63c48a0ea1c2b8b1a27af678de120ee82be0970d15b41f8525"]}, "until": {"mode": "narration", "reason": "", "text": "Your race is 12 days away.", "sha": ["4af404a040cbee0bb881a88377f7c249ad29395653832b9b7fcf5906d0fc65a9"]}, "interval": {"mode": "fallback", "reason": "advice slot states a quantity Python does not own", "text": "I couldn\'t give you an answer I could check against your data. My suggestion named an amount that none of your records support, so I\'m not showing it. Try asking about one thing at a time, or a shorter period.", "sha": ["601a4049c8a3fcbec90c929a6e2964bac3db7a5416c9e76c7caccd4f96fbc404", "36105dc181124d25d18a7dd6daab88e70e13f47862b01f47505d0603a9472a3c"]}, "own_numbers": {"mode": "narration", "reason": "", "text": "Three runs a week suits you for now, as your steps show: 8,412.", "sha": ["4f762872de31a8b2755679950560affd0c9171b9cd2989a9ec76d55665c500b1"]}}')
+
+
+@pytest.mark.parametrize("as_of", [TUE, WED, "2026-04-11"],
+                         ids=["lifting-day", "day-before", "rest-day"])
+@pytest.mark.parametrize("name,question,template", MATRIX,
+                         ids=[case[0] for case in MATRIX])
+def test_a_no_dose_answer_is_the_base_engine_s(vault, tmp_path, monkeypatch,
+                                                as_of, name, question,
+                                                template):
+    result, prompts = _run(monkeypatch, vault, tmp_path, MATRIX_ENTRIES,
+                           ["ack", template, template], question=question,
+                           as_of=as_of)
+    base = BASE_MATRIX[name]
+    assert (result["mode"], result["verification"]["reason"],
+            result["text"]) == (base["mode"], base["reason"], base["text"])
+    assert [hashlib.sha256(p.encode()).hexdigest()
+            for p in prompts[1:]] == base["sha"]
+    assert SOURCE_CALLS == []
+
+
+def test_a_dose_answer_reads_the_lines_once_and_the_repair_carries_them(
+        vault, tmp_path, monkeypatch):
+    """The model fetched no structured line, so its prompt is the base one;
+    its typed dose puts the lines in force (one read of the host), and only
+    the repair turn is taught the line placeholders and the draft slot."""
+    bad = "Do four sets of ten goblet squats."
+    result, prompts = _run(monkeypatch, vault, tmp_path, NO_LINE_ENTRIES,
+                           ["ack", bad, bad])
+    assert result["mode"] == "fallback"
+    assert result["verification"]["reason"] == ft.PLAN_LINE_FIGURE_REASON
+    assert SOURCE_CALLS == [(TUE, WED, THU)]
+    assert "PLAN LINES" not in prompts[1]
+    assert "PLAN LINES" in prompts[2] and ft.PLAN_DOSE_STATUS_KEY in prompts[2]
+    assert result["text"].startswith("Your plan for Tuesday, April 7: ")
+
+
+def test_a_fetched_day_is_read_from_the_facts_not_the_host(
+        vault, tmp_path, monkeypatch):
+    entries = [*PLAN_ENTRIES, _entry(f"plan/{TUE}/kind", "a training day"),
+               _entry(f"plan/{WED}/kind", "a rest day"),
+               _entry(f"plan/{THU}/kind", "a training day")]
+    bad = "Do four sets of ten goblet squats."
+    result, _ = _run(monkeypatch, vault, tmp_path, entries, ["ack", bad, bad])
+    assert result["mode"] == "fallback"
+    assert SOURCE_CALLS == []

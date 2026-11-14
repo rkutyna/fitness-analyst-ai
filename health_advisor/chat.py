@@ -1718,33 +1718,42 @@ def _fact_template_refusal_detail(template: str, scan: dict,
     return reason or "empty template"
 
 
-def _note_drafts(verification: dict, scan: dict, plan_lines: tuple) -> None:
+def _note_drafts(verification: dict, scan: dict) -> None:
     """Record the draft slots Python rendered, while plan lines are in force.
 
-    Only an answer with structured plan lines in force gains these keys, so
-    every other verification record is unchanged.
+    Only an attempt the structured lines were in force for gains these keys,
+    so every other verification record is unchanged.
     """
-    if plan_lines:
-        verification["plan_lines_in_force"] = len(plan_lines)
+    if scan.get("plan_lines_in_force"):
+        verification["plan_lines_in_force"] = scan["plan_lines_in_force"]
         verification["drafts"] = [d["text"] for d in scan.get("drafts") or []]
 
 
-def _plan_line_fallback(plan_lines: tuple, as_of: str) -> str | None:
-    """The fallback for a refused plan-line figure, in Python's words: the
-    planned lines for the answer's day (else the first day that has any), and
-    where the plan's doses change. None when no line can be stated."""
+_DRAFT_FALLBACK_LEAD = (
+    "I couldn't show that suggestion: it named a movement or an amount I "
+    "can't vouch for, or a movement your plan already has. ")
+
+
+def _plan_line_fallback(plan_lines: tuple, as_of: str,
+                        reason: str) -> str | None:
+    """The fallback for a refused plan-line figure or draft, in Python's
+    words: the planned lines for the answer's day (else the first day that
+    has any), then what this chat cannot change. None when no line can be
+    stated or the refusal is another kind."""
     from . import fact_template
 
     lines = [line for line in plan_lines if line is not None]
-    if not lines:
+    draft = reason.startswith(fact_template.DRAFT_REASON_PREFIX)
+    if not lines or not (draft
+                         or reason == fact_template.PLAN_LINE_FIGURE_REASON):
         return None
     day = str(as_of)[:10]
     chosen = ([line for line in lines if line["date"] == day]
               or [line for line in lines
                   if line["date"] == min(item["date"] for item in lines)])
     listed = "; ".join(dict.fromkeys(line["display"] for line in chosen))
-    return ("I can't change the sets or reps your plan gives in a chat "
-            f"answer. Your plan for {chosen[0]['when']}: {listed}. "
+    return ((_DRAFT_FALLBACK_LEAD if draft else "")
+            + f"Your plan for {chosen[0]['when']}: {listed}. "
             + fact_template.PLAN_DOSE_STATUS_SENTENCE)
 
 
@@ -3175,14 +3184,26 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     # Each cited metric's own most recent day with data, for the stale-window
     # marker below (health_advisor#428). Computed once over the closed fact
     # set, which neither narration attempt can add to.
-    # The structured plan lines in force for this answer (the dates the
-    # gathered facts cover, plus today and tomorrow), from the host. Empty
-    # without a host source or such lines: every step below is then exactly
-    # as it was.
-    plan_lines = fact_template.structured_plan_lines(
-        ctx, facts, as_of or date.today().isoformat())
-    if plan_lines:
+    # Structured plan lines. The guidance (and the dose-status fact it
+    # cites) goes in the prompt only when the gathered facts themselves hold
+    # a structured line; the lines IN FORCE (the dates the facts cover plus
+    # the answer's day and the next) are read from the host lazily, only for
+    # an attempt that types a dose or carries a draft slot. Any other answer
+    # is prompted and scanned exactly as before.
+    as_of_day = as_of or date.today().isoformat()
+    published_lines = fact_template.published_structured_lines(facts)
+    if published_lines:
         facts = {**facts, **fact_template.plan_dose_status_fact()}
+    lines_memo: list[tuple] = []
+
+    def plan_lines() -> tuple:
+        if not lines_memo:
+            lines_memo.append(fact_template.structured_plan_lines(
+                ctx, facts, as_of_day))
+        return lines_memo[0]
+
+    # Shown the lines, the model is held to them for any dose it types.
+    plan_lines.eager = bool(published_lines)
 
     metric_horizons = _ask_metric_horizons(
         ctx, {fact.get("metric") for fact in facts.values()
@@ -3195,7 +3216,8 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     rating_scale_guidance = fact_template.rating_scale_guidance(facts)
     # Empty unless the fact set carries published plan lines, so every other
     # answer's prompt is unchanged byte for byte.
-    plan_lines_guidance = fact_template.plan_lines_guidance(facts, plan_lines)
+    plan_lines_guidance = fact_template.plan_lines_guidance(
+        facts, published_lines)
     # Prompt-cache layout (health_advisor#304). This call is deliberately a
     # FRESH, tool-less prompt, not a continuation of the gather transcript,
     # and its question-independent instruction block leads so that block is
@@ -3273,7 +3295,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     }
     verification.update(_ask_fact_counters(
         question, facts, figure_facts, scan, withheld_fact_keys))
-    _note_drafts(verification, scan, plan_lines)
+    _note_drafts(verification, scan)
     interpolated = fact_template.interpolate_template(
         template, facts, advice_quantities=advice_quantities,
         plan_lines=plan_lines)
@@ -3378,8 +3400,17 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
             facts, ledger)
     if denied_available_figure:
         refusal_detail += "\n\n" + _asked_metric_fact_prompt(question, facts)
+    # Lines put in force by this attempt's dose, with no guidance sent: the
+    # repair turn carries the guidance and the fact it cites.
+    lines_added = ""
+    if scan.get("plan_lines_in_force") and not plan_lines_guidance:
+        status = fact_template.plan_dose_status_fact()
+        facts = {**facts, **status}
+        lines_added = (
+            "\n\n" + fact_template.plan_lines_guidance(facts, plan_lines())
+            + "\n\nADDED FACT:\n" + fact_template.render_fact_set(status))
     repair_prompt = (
-        final_prompt + _REPAIR_PROMPT_HEAD + template +
+        final_prompt + lines_added + _REPAIR_PROMPT_HEAD + template +
         "\n\nEXACT GATE REFUSAL:\n" + refusal_detail)
     retry_status_before = llm.last_loop_status()
     raw = llm.tool_loop(
@@ -3419,7 +3450,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     }
     retry_verification.update(_ask_fact_counters(
         question, facts, figure_facts, retry_scan, withheld_fact_keys))
-    _note_drafts(retry_verification, retry_scan, plan_lines)
+    _note_drafts(retry_verification, retry_scan)
     retry_interpolated = fact_template.interpolate_template(
         retry_template, facts, advice_quantities=retry_advice_quantities,
         plan_lines=plan_lines)
@@ -3507,10 +3538,10 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
                     ledger)
     if not retry_verification["ok"] or retry_interpolated is None:
         fallback_text = None
-        if (plan_lines and retry_verification.get("reason")
-                == fact_template.PLAN_LINE_FIGURE_REASON):
+        if retry_scan.get("plan_lines_in_force"):
             fallback_text = _plan_line_fallback(
-                plan_lines, as_of or date.today().isoformat())
+                plan_lines(), as_of_day,
+                str(retry_verification.get("reason") or ""))
         return {
             "text": fallback_text or _fallback_answer(retry_verification),
             "mode": "fallback",

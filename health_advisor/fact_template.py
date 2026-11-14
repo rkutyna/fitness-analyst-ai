@@ -2955,11 +2955,14 @@ _PLAN_LINES_GUIDANCE_TEMPLATE = (
     "type, in prose or in an advice slot, are refused. To propose work that "
     "is NOT in the plan (an extra exercise, a warm-up or rehab move), write "
     "one draft slot per exercise: {draft:exercise=NAME|sets=N|reps=N}, or "
-    "hold=N (seconds) in place of reps, or {draft:exercise=NAME} with no "
-    "figures. NAME must be an exercise that no published line names, and a "
-    "draft has no weight. Python checks the draft, writes it out in its own "
-    "words, and marks it to the user as outside their plan, so place it "
-    "where a short phrase naming the exercise reads naturally."
+    "hold=N (seconds) in place of reps, always with sets, or "
+    "{draft:exercise=NAME} with no figures; each field once. NAME is the "
+    "plain exercise name in at most five words, it must be an exercise that "
+    "no published line names, and a draft has no weight. Python checks the "
+    "draft, writes it out in its own words (the sets, reps and the name), "
+    "and marks it to the user as outside their plan, so place it where a "
+    "short phrase naming the exercise reads naturally and do not repeat "
+    "the name beside it."
 )
 
 

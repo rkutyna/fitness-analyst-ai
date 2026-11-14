@@ -448,7 +448,7 @@ def test_the_prompt_without_lines_is_byte_identical(vault, tmp_path,
 # The same turn with the lines published: the base prompt plus one guidance
 # block in the per-turn tail. Pinned so any later edit to it is deliberate.
 LINE_PROMPT_SHA256 = (
-    "989c4b92bc2f0b053d51e5d7e0aa9c69ddd82848f476af5163cf12fa6a5f6347")
+    "3ee4d51c72158ea77edce0f28c0c539ef590d134c0d6971d4d693c7eb794bbf1")
 
 
 def test_the_prompt_with_lines_adds_only_the_guidance(vault, tmp_path,

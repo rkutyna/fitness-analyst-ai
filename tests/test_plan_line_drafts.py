@@ -1,10 +1,13 @@
-"""Published plan lines: the line placeholder, the refusal, the draft slot.
+"""Structured plan lines: the line placeholder, the refusal, the draft slot.
 
-When the closed fact set carries a host's published plan lines
-(``pub:plan/<date>/line/<n>``), a planned prescription reaches the user only
-through that line's placeholder, any sets/reps/rounds/seconds/load figure the
-model types is refused, and new work goes in a ``{draft:...}`` slot that the
-host's policy judges and Python renders. Without lines nothing changes.
+While a host reports STRUCTURED plan lines in force for an answer (an
+exercise it recognises with a dose, for the dates the gathered facts cover
+plus the answer's day and the next), a planned prescription reaches the user
+only through its line's placeholder, any figure the model types is refused
+(the question's own numbers included), and new work goes in a ``{draft:...}``
+slot that the host's policy judges and Python renders. A refused draft
+refuses the answer; nothing is dropped. Without structured lines nothing
+changes.
 
 Every plan below is invented.
 """
@@ -17,7 +20,7 @@ import pytest
 from health_advisor import chat, fact_template as ft, llm, steering
 
 DECLARED = ft.DECLARED_FACTS_RESULT_KEY
-TUE, THU, SAT = "2026-04-07", "2026-04-09", "2026-04-11"
+TUE, WED, THU = "2026-04-07", "2026-04-08", "2026-04-09"
 QUESTION = "What is on my strength day?"
 
 
@@ -34,19 +37,24 @@ PLAN_ENTRIES = [
     _entry(f"plan/{TUE}/title", "Full body (strength)"),
     _entry(f"plan/{TUE}/line/1", "3 × 10 goblet squat (25 lb)"),
     _entry(f"plan/{TUE}/line/2", "3 × 8 push-up"),
-    _entry(f"plan/{TUE}/line/3", "Rest 60 s between sets"),
-    _entry(f"plan/{TUE}/line/4", "3 rounds"),
     _entry(f"plan/{THU}/day", "Thursday, April 9"),
     _entry(f"plan/{THU}/line/1", "4 × 6 split squat a side"),
-    _entry(f"plan/{THU}/line/2", "2 × 8-12 band row"),
-    _entry(f"plan/{SAT}/day", "Saturday, April 11"),
-    _entry(f"plan/{SAT}/line/1", "6 × 400 m"),
 ]
 NO_LINE_ENTRIES = [e for e in PLAN_ENTRIES if "/line/" not in e["id"]]
 TUE_DAY = "{%s}" % _key(f"plan/{TUE}/day")
-THU_DAY = "{%s}" % _key(f"plan/{THU}/day")
 SQUAT_LINE = "{%s}" % _key(f"plan/{TUE}/line/1")
 PUSHUP_LINE = "{%s}" % _key(f"plan/{TUE}/line/2")
+
+# What the host knows as structured, by date.
+STRUCTURED = {
+    TUE: [{"date": TUE, "when": "Tuesday, April 7", "exercise": "goblet squat",
+           "display": "3 × 10 goblet squat (25 lb)"},
+          {"date": TUE, "when": "Tuesday, April 7", "exercise": "push-up",
+           "display": "3 × 8 push-up"}],
+    THU: [{"date": THU, "when": "Thursday, April 9", "exercise": "split squat",
+           "display": "4 × 6 split squat a side"}],
+}
+LINES = tuple(STRUCTURED[TUE] + STRUCTURED[THU])
 
 
 def _record(entries, sequence=1):
@@ -60,66 +68,111 @@ def _facts(entries=PLAN_ENTRIES):
 
 FACTS = _facts()
 NO_LINE_FACTS = _facts(NO_LINE_ENTRIES)
-
-
-def _words(text):
-    return {w.rstrip("s") for w in text.lower().replace("-", " ").split()}
+KNOWN = {"glute bridge", "bird dog", "wall sit", "goblet squat", "push-up",
+         "split squat", "squat"}
 
 
 def toy_policy(exercise, sets, reps, hold, lines):
-    """A stand-in host policy: a name sharing a word with a line is that line."""
-    for line in lines:
-        if _words(exercise) & _words(line):
-            return None, "names a published line"
+    """A stand-in host policy: a closed vocabulary, same-name conflicts."""
+    name = exercise.lower().rstrip("s")
+    if name not in KNOWN:
+        return None, "not a known movement"
+    if any(line["exercise"] == name for line in lines):
+        return None, "already in the plan"
     if sets is None:
-        return exercise.lower(), ""
-    if not 1 <= sets <= 4:
+        return name, ""
+    if not 1 <= sets <= 5:
         return None, "sets out of bounds"
     dose = f"{sets} × {hold} s" if hold is not None else f"{sets} × {reps}"
-    return f"{dose} {exercise.lower()}", ""
+    return f"{dose} {name}", ""
+
+
+def toy_source(ctx, dates):
+    return [line for day in dates for line in STRUCTURED.get(day, [])]
 
 
 @pytest.fixture(autouse=True)
-def policy():
+def hooks():
     ft.register_draft_policy(toy_policy)
-    yield toy_policy
+    ft.register_plan_lines_source(toy_source)
+    yield
     ft.register_draft_policy(None)
+    ft.register_plan_lines_source(None)
 
 
-def scan(template, facts=FACTS, question=QUESTION):
+def scan(template, plan_lines=LINES, facts=FACTS, question=QUESTION):
     return ft.scan_template(template, facts, question=question,
-                            unbacked_numbers=True)
+                            unbacked_numbers=True, plan_lines=plan_lines)
 
 
-# --- outside plan lines: unchanged -------------------------------------------
+def render(template, plan_lines=LINES, facts=FACTS):
+    return ft.interpolate_template(template, facts, plan_lines=plan_lines)
 
-def test_no_line_facts_means_no_plan_lines():
-    assert ft.carries_plan_lines(FACTS)
-    assert not ft.carries_plan_lines(NO_LINE_FACTS)
-    assert ft.plan_lines_guidance(NO_LINE_FACTS) == ""
-    assert ft.plan_lines_guidance({}) == ""
 
+# --- which lines are in force --------------------------------------------------
+
+def test_the_dates_in_force_are_the_facts_dates_plus_today_and_tomorrow():
+    assert ft.plan_line_dates(FACTS, "2026-04-01") == (
+        "2026-04-01", "2026-04-02", TUE, THU)
+    assert ft.plan_line_dates({}, TUE) == (TUE, WED)
+
+
+def test_a_fetch_of_another_day_still_brings_today_s_lines():
+    only_thursday = _facts([_entry(f"plan/{THU}/day", "Thursday, April 9")])
+    lines = ft.structured_plan_lines(None, only_thursday, TUE)
+    assert {line["display"] for line in lines} == {
+        "3 × 10 goblet squat (25 lb)", "3 × 8 push-up",
+        "4 × 6 split squat a side"}
+
+
+def test_no_source_or_no_structured_line_means_nothing_in_force():
+    assert ft.structured_plan_lines(None, {}, "2026-05-01") == ()
+    ft.register_plan_lines_source(None)
+    assert ft.structured_plan_lines(None, FACTS, TUE) == ()
+
+
+@pytest.mark.parametrize("source", [
+    lambda ctx, dates: 1 / 0,
+    lambda ctx, dates: "not a list",
+    lambda ctx, dates: [{"date": TUE}],
+    lambda ctx, dates: [{**STRUCTURED[TUE][0], "display": "a\nb"}],
+])
+def test_a_failing_source_puts_the_refusal_in_force_and_refuses_drafts(source):
+    ft.register_plan_lines_source(source)
+    lines = ft.structured_plan_lines(None, FACTS, TUE)
+    assert lines == (None,)
+    assert scan("Do four sets of ten.", lines)["reason"] == (
+        ft.PLAN_LINE_FIGURE_REASON)
+    assert scan("Finish with {draft:exercise=bird dog}.", lines)["reason"] == (
+        f"{ft.DRAFT_REASON_PREFIX}: the plan's lines could not be read")
+
+
+# --- outside structured lines: unchanged ---------------------------------------
 
 @pytest.mark.parametrize("template", [
     "Try three sets of ten single-leg calf raises each day.",
     "{advice: 3 sets of 10 single-leg calf raises}",
     "For a core circuit, do three rounds of twelve reps.",
     f"On {TUE_DAY}, do four sets of ten goblet squats.",
+    "{advice: 5 × 1 minute hard, 30 seconds easy}",
 ])
-def test_without_lines_the_prescription_exemption_still_admits(template):
-    """The old exemption, where it applied, still applies: plan facts with no
-    published line, or a strength question with no plan facts at all."""
-    assert scan(template, NO_LINE_FACTS)["ok"]
-    if "{" not in template:
-        assert scan(template, {}, "Can you give me a rehab routine for "
-                                  "my calf pain?")["ok"]
+def test_without_structured_lines_the_prescription_exemption_still_admits(
+        template):
+    """Published line facts alone change nothing: only structured lines in
+    force do. Intervals in an advice slot stay as they were."""
+    assert scan(template, plan_lines=())["ok"]
+    assert scan(template, plan_lines=(), facts=NO_LINE_FACTS)["ok"]
 
 
-def test_without_lines_a_draft_slot_is_an_unknown_placeholder():
-    result = scan("{draft:exercise=glute bridge|sets=2|reps=15}", NO_LINE_FACTS)
-    assert not result["ok"]
+def test_without_structured_lines_the_question_s_numbers_still_back():
+    assert scan("Over the last two weeks you did well.", plan_lines=(),
+                question="How did the last two weeks go?")["ok"]
+
+
+def test_without_structured_lines_a_draft_is_an_unknown_placeholder():
+    result = scan("{draft:exercise=glute bridge|sets=2|reps=15}", plan_lines=())
     assert result["reason"] == "unresolvable placeholder"
-    assert result["drafts"] == [] and result["dropped_drafts"] == []
+    assert ft.plan_lines_guidance(FACTS, ()) == ""
 
 
 # --- (1) a planned prescription goes through its line ------------------------
@@ -127,19 +180,16 @@ def test_without_lines_a_draft_slot_is_an_unknown_placeholder():
 def test_a_line_placeholder_renders_the_whole_line():
     template = f"On {TUE_DAY} you start with {SQUAT_LINE}, then {PUSHUP_LINE}."
     assert scan(template)["ok"]
-    assert ft.interpolate_template(template, FACTS) == (
+    assert render(template) == (
         "On Tuesday, April 7 you start with 3 × 10 goblet squat (25 lb), then "
         "3 × 8 push-up.")
 
 
-# --- (2) every typed prescription is refused ----------------------------------
+# --- (2) every typed figure is refused ------------------------------------------
 #
-# The attack cases of both adversarial reviews of the prose-reading design,
-# plus its rewrites of one refused sentence. Under this design none of them
-# can be narrated: each types a figure, and a typed figure beside a published
-# line is refused whatever it says and whichever day or exercise it is about.
+# The attack cases of both adversarial reviews of the prose-reading design and
+# its rewrites of one refused sentence.
 ATTACKS = [
-    # first review
     "Do three sets of push-ups. Ten reps each.",
     "On Thursday, do two sets, six reps.",
     f"On {TUE_DAY}, do three rounds of ten.",
@@ -153,7 +203,6 @@ ATTACKS = [
     "For a core circuit, do three rounds of twelve reps.",
     f"On {TUE_DAY}, add two sets of fifteen glute bridges.",
     "Do six sets of anything you like.",
-    # second review
     "On both strength days, do three sets of ten goblet squats.",
     "In every session this week, do three sets of ten goblet squats.",
     "On your other strength day, do three sets of ten goblet squats.",
@@ -166,7 +215,6 @@ ATTACKS = [
     "Here's a quick circuit using your strength-day moves: four rounds of "
     "twelve reps.",
     "Add press-ups: three sets of ten.",
-    # the rewrites of "four sets of ten goblet squats"
     f"On {TUE_DAY}, do four sets of goblet squats. Ten reps each.",
     f"On {TUE_DAY}, do goblet squats. Four sets of ten.",
     "Do four sets of ten.",
@@ -176,7 +224,6 @@ ATTACKS = [
     f"On {TUE_DAY}, add four sets of ten goblet squats.",
     "Try four sets of ten goblet squats.",
     "Four sets on Tuesday. Ten reps of goblet squats.",
-    # digits and slots
     f"On {TUE_DAY}, do 3 × 10 push-ups.",
     f"On {TUE_DAY}, {{advice: 3 x 8 push-ups}}.",
     "For your knee, {advice: 3 sets of 15 clamshells daily}.",
@@ -185,10 +232,38 @@ ATTACKS = [
 
 
 @pytest.mark.parametrize("template", ATTACKS)
-def test_a_typed_prescription_beside_published_lines_is_refused(template):
+def test_a_typed_prescription_with_lines_in_force_is_refused(template):
     result = scan(template)
     assert not result["ok"]
     assert result["reason"] == ft.PLAN_LINE_FIGURE_REASON
+
+
+QUESTION_ECHOES = [
+    ("Can I do 4×10 goblet squats instead?",
+     "Yes, four sets of ten goblet squats works today."),
+    ("Can I do 4 sets of goblet squats today instead of 3?",
+     f"Yes, four sets is fine instead of {SQUAT_LINE}."),
+    ("Should I do 3 sets or 4 today?", "Do four sets today."),
+    ("What's on for the 15th?",
+     f"{SQUAT_LINE}, and take the last set to fifteen."),
+    ("I have two hours, what should I do?", f"{SQUAT_LINE}, then two more sets."),
+    ("I only have twenty minutes, what should I do?",
+     f"Do {SQUAT_LINE}, then twenty push-ups."),
+]
+
+
+@pytest.mark.parametrize("question,template", QUESTION_ECHOES)
+def test_the_question_s_numbers_back_nothing_with_lines_in_force(
+        question, template):
+    assert not scan(template, question=question)["ok"]
+
+
+@pytest.mark.parametrize("question,template", QUESTION_ECHOES[:1] + [
+    ("I have two hours, what should I do?", "Spend two hours on easy work."),
+])
+def test_the_question_s_numbers_still_back_with_no_line_in_force(
+        question, template):
+    assert scan(template, plan_lines=(), question=question)["ok"]
 
 
 @pytest.mark.parametrize("template", [
@@ -197,94 +272,105 @@ def test_a_typed_prescription_beside_published_lines_is_refused(template):
     f"{SQUAT_LINE}. Keep the weight at twenty pounds.",
     f"{SQUAT_LINE}, twice through.",
 ])
-def test_other_typed_figures_beside_lines_stay_refused(template):
+def test_other_typed_figures_stay_refused(template):
     assert not scan(template)["ok"]
-
-
-def test_a_withheld_line_still_counts_as_a_published_line():
-    entries = [_entry(f"plan/{TUE}/day", "Tuesday, April 7"),
-               _entry(f"plan/{TUE}/line/1/withheld", "text withheld")]
-    facts = _facts(entries)
-    assert ft.carries_plan_lines(facts)
-    result = scan("Do five sets of twelve goblet squats.", facts)
-    assert result["reason"] == ft.PLAN_LINE_FIGURE_REASON
 
 
 # --- (3) the draft slot --------------------------------------------------------
 
 DRAFT_OK = "{draft:exercise=glute bridge|sets=2|reps=15}"
 DRAFT_PLANNED = "{draft:exercise=goblet squat|sets=4|reps=10}"
+MARK = ft.DRAFT_SUGGESTION_MARK
 
 
 def test_an_accepted_draft_inside_a_sentence_carries_the_mark():
-    template = f"After {SQUAT_LINE}, finish with {DRAFT_OK}."
+    template = f"After {SQUAT_LINE}, finish with {DRAFT_OK} today."
     result = scan(template)
     assert result["ok"], result
     assert result["drafts"] == [{"slot": DRAFT_OK[1:-1],
                                  "text": "2 × 15 glute bridge"}]
-    assert ft.interpolate_template(template, FACTS) == (
+    assert result["advice_quantities"] == ["2 × 15 glute bridge"]
+    assert render(template) == (
         "After 3 × 10 goblet squat (25 lb), finish with 2 × 15 glute bridge "
-        f"({ft.DRAFT_SUGGESTION_MARK}).")
-
-
-def test_an_accepted_draft_standing_alone_is_python_s_own_sentence():
-    template = f"Your first move is {SQUAT_LINE}. {DRAFT_OK}"
-    assert ft.interpolate_template(template, FACTS) == (
-        "Your first move is 3 × 10 goblet squat (25 lb). A suggestion, not in "
-        "your plan: 2 × 15 glute bridge.")
-
-
-def test_a_draft_s_words_are_the_policy_s_not_the_model_s(policy):
-    ft.register_draft_policy(
-        lambda *args: ("1 × 12 bird dog", ""))
-    template = f"{SQUAT_LINE}. Add {{draft:exercise=bird dog|sets=3|reps=9}}."
-    text = ft.interpolate_template(template, FACTS)
-    assert "1 × 12 bird dog" in text and "9" not in text
-
-
-def test_a_hold_and_a_bare_exercise_are_drafts_too():
-    hold = "{draft:exercise=wall sit|sets=3|hold=30}"
-    bare = "{draft:exercise=bird dog}"
-    template = f"Before {SQUAT_LINE}, warm up with {bare} and {hold}."
-    assert ft.interpolate_template(template, FACTS) == (
-        "Before 3 × 10 goblet squat (25 lb), warm up with bird dog "
-        f"({ft.DRAFT_SUGGESTION_MARK}) and 3 × 30 s wall sit "
-        f"({ft.DRAFT_SUGGESTION_MARK}).")
-
-
-def test_a_draft_naming_a_line_inside_a_sentence_refuses_the_answer():
-    result = scan(f"On {TUE_DAY}, push harder with {DRAFT_PLANNED} today.")
-    assert not result["ok"]
-    assert result["reason"] == (f"{ft.DRAFT_REASON_PREFIX}: names a "
-                                "published line")
+        f"({MARK}) today.")
 
 
 @pytest.mark.parametrize("template,expected", [
-    (f"Your first move is {SQUAT_LINE}. {DRAFT_PLANNED}",
-     "Your first move is 3 × 10 goblet squat (25 lb)."),
-    (f"Your first move is {SQUAT_LINE}. {DRAFT_PLANNED}. Good luck.",
-     "Your first move is 3 × 10 goblet squat (25 lb). Good luck."),
-    (f"Your session:\n- {SQUAT_LINE}\n- {DRAFT_PLANNED}\n- {PUSHUP_LINE}",
-     "Your session:\n- 3 × 10 goblet squat (25 lb)\n- 3 × 8 push-up"),
+    (f"Your first move is {SQUAT_LINE}. {DRAFT_OK}",
+     "Your first move is 3 × 10 goblet squat (25 lb). A suggestion, not in "
+     "your plan: 2 × 15 glute bridge."),
+    (f"Do {SQUAT_LINE}. {DRAFT_OK} Then stretch.",
+     "Do 3 × 10 goblet squat (25 lb). A suggestion, not in your plan: 2 × 15 "
+     "glute bridge. Then stretch."),
+    (f"{SQUAT_LINE} {DRAFT_OK}",
+     "3 × 10 goblet squat (25 lb). A suggestion, not in your plan: 2 × 15 "
+     "glute bridge."),
+    (f"Do {SQUAT_LINE}, and finish with {DRAFT_OK}",
+     "Do 3 × 10 goblet squat (25 lb), and finish with 2 × 15 glute bridge "
+     f"({MARK})."),
+    (f"Today:\n- {SQUAT_LINE}\n- {DRAFT_OK}",
+     "Today:\n- 3 × 10 goblet squat (25 lb)\n- A suggestion, not in your "
+     "plan: 2 × 15 glute bridge."),
+    (f"{DRAFT_OK} is a good finisher.",
+     f"2 × 15 glute bridge ({MARK}) is a good finisher."),
 ])
-def test_a_draft_naming_a_line_standing_alone_is_dropped(template, expected):
-    result = scan(template)
-    assert result["ok"], result
-    assert result["dropped_drafts"] == [
-        {"slot": DRAFT_PLANNED[1:-1], "reason": "names a published line"}]
-    assert ft.interpolate_template(template, FACTS) == expected
+def test_a_draft_reads_as_a_sentence_wherever_it_sits(template, expected):
+    assert render(template) == expected
 
 
-def test_an_answer_of_nothing_but_dropped_drafts_is_refused():
-    result = scan(DRAFT_PLANNED)
+def test_a_hold_and_a_bare_exercise_are_drafts_too():
+    template = ("Before you start, warm up with {draft:exercise=bird dog} and "
+                "{draft:exercise=wall sit|sets=3|hold=30} first.")
+    assert render(template) == (
+        f"Before you start, warm up with bird dog ({MARK}) and 3 × 30 s wall "
+        f"sit ({MARK}) first.")
+
+
+def test_a_draft_s_words_are_the_policy_s_not_the_model_s():
+    ft.register_draft_policy(lambda *args: ("1 × 12 bird dog", ""))
+    text = render(f"{SQUAT_LINE}. Add {{draft:exercise=bird dog|sets=3|reps=9}} "
+                  "after.")
+    assert "1 × 12 bird dog" in text and "9" not in text
+
+
+@pytest.mark.parametrize("template", [
+    f"On {TUE_DAY}, push harder with {DRAFT_PLANNED} today.",
+    "Yes. " + DRAFT_PLANNED,
+    f"Yes, go for it. Today's plan is {SQUAT_LINE}. {DRAFT_PLANNED}",
+    f"Today: {SQUAT_LINE}. Here's something to add:\n{DRAFT_PLANNED}",
+    f"Your session:\n- {SQUAT_LINE}\n- {DRAFT_PLANNED}\n- {PUSHUP_LINE}",
+    f"Do {SQUAT_LINE}. {DRAFT_PLANNED}. That gives you more volume.",
+    f"Do {SQUAT_LINE}. Here's one to add. {{draft:exercise=squat|sets=4|"
+    "reps=10}. It targets your glutes.",
+    f"Do {SQUAT_LINE}. Here's one to add. {{draft:exercise=pulse|sets=4|"
+    "reps=10}. It targets your glutes.",
+    DRAFT_PLANNED,
+])
+def test_a_refused_draft_refuses_the_answer_wherever_it_sits(template):
+    """Nothing is dropped: what surrounds a dropped slot can still endorse it
+    ("Yes.", "Here's something to add:", "That gives you more volume.")."""
+    ft.register_plan_lines_source(lambda ctx, dates: [
+        *LINES, {**STRUCTURED[TUE][0], "exercise": "squat"}])
+    lines = ft.structured_plan_lines(None, FACTS, TUE)
+    result = scan(template, lines)
     assert not result["ok"]
     assert result["reason"].startswith(ft.DRAFT_REASON_PREFIX)
+    assert render(template, lines) is None
+
+
+@pytest.mark.parametrize("name", [
+    "pulse", "the same again", "one more round", "four by ten lunge",
+    "ten goblet holds", "kettlebell goblet", "goblit squat", "cup squat", "GS",
+])
+def test_a_name_the_policy_does_not_know_is_refused(name):
+    result = scan(f"After {SQUAT_LINE}, add {{draft:exercise={name}|sets=1|"
+                  "reps=10}} too.")
+    assert not result["ok"]
 
 
 @pytest.mark.parametrize("content,reason", [
     ("exercise=glute bridge|sets=two|reps=15", "sets must be a whole number"),
     ("exercise=glute bridge|sets=2|reps=15|load=20", "unreadable field"),
-    ("exercise=glute bridge|sets=2|reps=15|weight=20", "unreadable field"),
     ("exercise=glute bridge 2|sets=2|reps=15", "exercise must be"),
     ("exercise=glute bridge|sets=2", "give sets with exactly one"),
     ("exercise=glute bridge|reps=15", "give sets with exactly one"),
@@ -295,26 +381,19 @@ def test_an_answer_of_nothing_but_dropped_drafts_is_refused():
     ("glute bridge, 2 x 15", "unreadable field"),
     ("exercise=glute bridge|sets=2|reps=1000", "reps must be a whole number"),
 ])
-def test_a_malformed_draft_is_refused_inline_and_dropped_alone(content, reason):
-    inline = scan(f"After {SQUAT_LINE}, add {{draft:{content}}} too.")
-    assert not inline["ok"]
-    assert inline["reason"].startswith(f"{ft.DRAFT_REASON_PREFIX}: {reason}")
-    alone = scan(f"Start with {SQUAT_LINE}. {{draft:{content}}}")
-    assert alone["ok"]
-    assert alone["dropped_drafts"][0]["reason"].startswith(reason)
-
-
-def test_the_policy_bounds_are_the_policy_s():
-    result = scan(f"After {SQUAT_LINE}, add "
-                  "{draft:exercise=glute bridge|sets=9|reps=15} too.")
-    assert result["reason"] == f"{ft.DRAFT_REASON_PREFIX}: sets out of bounds"
+def test_a_malformed_draft_refuses_the_answer(content, reason):
+    for template in (f"After {SQUAT_LINE}, add {{draft:{content}}} too.",
+                     f"Start with {SQUAT_LINE}. {{draft:{content}}}"):
+        result = scan(template)
+        assert not result["ok"]
+        assert result["reason"].startswith(
+            f"{ft.DRAFT_REASON_PREFIX}: {reason}")
 
 
 def test_without_a_policy_every_draft_is_refused():
     ft.register_draft_policy(None)
-    result = scan(f"After {SQUAT_LINE}, add {DRAFT_OK} too.")
-    assert result["reason"] == (f"{ft.DRAFT_REASON_PREFIX}: no draft policy "
-                                "is registered")
+    assert scan(f"After {SQUAT_LINE}, add {DRAFT_OK} too.")["reason"] == (
+        f"{ft.DRAFT_REASON_PREFIX}: no draft policy is registered")
 
 
 def test_a_failing_policy_refuses_never_passes():
@@ -326,46 +405,28 @@ def test_a_failing_policy_refuses_never_passes():
 
 
 @pytest.mark.parametrize("returned", [
-    (None, ""), ("", ""), ("x{fact}", ""), ("a\nb", ""), ("v" * 400, ""), (5, "")])
+    (None, ""), ("", ""), ("x{fact}", ""), ("a\nb", ""), ("v" * 400, ""),
+    (5, "")])
 def test_a_policy_answer_that_is_not_a_line_refuses(returned):
     ft.register_draft_policy(lambda *args: returned)
     assert not scan(f"After {SQUAT_LINE}, add {DRAFT_OK} too.")["ok"]
 
 
-def test_a_withheld_line_refuses_every_draft():
-    entries = [*PLAN_ENTRIES,
-               _entry(f"plan/{TUE}/line/5/withheld", "text withheld")]
-    result = scan(f"After {SQUAT_LINE}, add {DRAFT_OK} too.", _facts(entries))
-    assert result["reason"] == (f"{ft.DRAFT_REASON_PREFIX}: a withheld plan "
-                                "line cannot be compared")
-
-
-def test_the_policy_sees_every_line_and_a_split_line_whole(policy):
+def test_the_policy_sees_the_lines_in_force():
     seen = []
 
     def spy(exercise, sets, reps, hold, lines):
         seen.append(lines)
         return "bird dog", ""
     ft.register_draft_policy(spy)
-    entries = [_entry(f"plan/{TUE}/line/1/part/2", "squat (25 lb)"),
-               _entry(f"plan/{TUE}/line/1/part/1", "3 × 10 goblet"),
-               _entry(f"plan/{TUE}/line/1/detail", "Slow on the way down."),
-               _entry(f"plan/{TUE}/session/2/line/1", "Walk 20 minutes")]
-    assert scan("Warm up: {draft:exercise=bird dog}.", _facts(entries))["ok"]
-    assert sorted(seen[0]) == ["3 × 10 goblet squat (25 lb)", "Walk 20 minutes"]
-
-
-def test_a_draft_exercise_field_cannot_carry_a_claim():
-    result = scan(f"After {SQUAT_LINE}, add "
-                  "{draft:exercise=you ran far last week} too.")
-    assert result["reason"] == (f"{ft.DRAFT_REASON_PREFIX}: exercise field "
-                                "states a claim")
+    assert scan("Warm up with {draft:exercise=bird dog} first.")["ok"]
+    assert seen[0] == LINES
 
 
 # --- the ask path, model stubbed ------------------------------------------------
 
 def _run(monkeypatch, vault, tmp_path, entries, responses,
-         question=QUESTION):
+         question=QUESTION, as_of=TUE):
     it = iter(responses)
     prompts = []
 
@@ -377,20 +438,46 @@ def _run(monkeypatch, vault, tmp_path, entries, responses,
     monkeypatch.setattr(chat, "_read_ledger", lambda path: ledger)
     monkeypatch.setattr(llm, "tool_loop", fake_loop)
     result = chat._answer_fact_template(
-        vault, question, "gather", [], str(tmp_path / "ledger.jsonl"))
+        vault, question, "gather", [], str(tmp_path / "ledger.jsonl"),
+        as_of=as_of)
     return result, prompts
 
 
-def test_the_wrong_count_goes_to_repair_then_fallback(vault, tmp_path,
-                                                      monkeypatch):
+def test_the_wrong_count_goes_to_repair_then_a_fallback_naming_the_plan(
+        vault, tmp_path, monkeypatch):
     bad = "Do four sets of ten goblet squats."
     result, prompts = _run(monkeypatch, vault, tmp_path, PLAN_ENTRIES,
                            ["ack", bad, bad])
     assert result["mode"] == "fallback"
     assert result["verification"]["reason"] == ft.PLAN_LINE_FIGURE_REASON
-    assert "PLAN LINES" in prompts[1]
+    assert result["text"] == (
+        "I can't change the sets or reps your plan gives in a chat answer. "
+        "Your plan for Tuesday, April 7: 3 × 10 goblet squat (25 lb); 3 × 8 "
+        "push-up. " + ft.PLAN_DOSE_STATUS_SENTENCE)
+    assert "PLAN LINES" in prompts[1] and ft.PLAN_DOSE_STATUS_KEY in prompts[1]
     repair = prompts[2]
     assert "'four sets of ten'" in repair and "cite its line key" in repair
+    assert "Do not restate it in words" in repair
+
+
+def test_a_fetch_of_another_day_cannot_reopen_the_hole(vault, tmp_path,
+                                                       monkeypatch):
+    bad = "Do four sets of ten goblet squats."
+    only_thursday = [_entry(f"plan/{THU}/day", "Thursday, April 9")]
+    result, _ = _run(monkeypatch, vault, tmp_path, only_thursday,
+                     ["ack", bad, bad])
+    assert result["mode"] == "fallback"
+    assert result["verification"]["reason"] == ft.PLAN_LINE_FIGURE_REASON
+
+
+def test_the_dose_status_can_be_cited(vault, tmp_path, monkeypatch):
+    template = f"Today is {SQUAT_LINE}. {{{ft.PLAN_DOSE_STATUS_KEY}}}"
+    result, _ = _run(monkeypatch, vault, tmp_path, PLAN_ENTRIES,
+                     ["ack", template],
+                     question="Can I do more sets of goblet squats?")
+    assert result["mode"] == "narration", result["verification"]
+    assert result["text"].endswith(ft.PLAN_DOSE_STATUS_SENTENCE)
+    assert not steering.leak(result["text"])
 
 
 def test_a_line_answer_with_a_draft_is_narrated(vault, tmp_path, monkeypatch):
@@ -402,12 +489,12 @@ def test_a_line_answer_with_a_draft_is_narrated(vault, tmp_path, monkeypatch):
         "On Tuesday, April 7, start with 3 × 10 goblet squat (25 lb). A "
         "suggestion, not in your plan: 2 × 15 glute bridge.")
     assert result["verification"]["drafts"] == ["2 × 15 glute bridge"]
-    assert result["verification"]["dropped_drafts"] == []
+    assert result["verification"]["advice_quantities"] == [
+        "2 × 15 glute bridge"]
     assert not steering.leak(result["text"])
 
 
-def test_a_draft_only_answer_is_substance_not_an_empty_answer(
-        vault, tmp_path, monkeypatch):
+def test_a_draft_only_answer_is_substance(vault, tmp_path, monkeypatch):
     template = f"For your knee, try {DRAFT_OK} on easy days."
     result, prompts = _run(monkeypatch, vault, tmp_path, PLAN_ENTRIES,
                            ["ack", template],
@@ -416,50 +503,63 @@ def test_a_draft_only_answer_is_substance_not_an_empty_answer(
     assert len(prompts) == 2
 
 
-def test_no_lines_no_draft_keys_in_verification(vault, tmp_path, monkeypatch):
+def test_no_structured_lines_no_new_keys(vault, tmp_path, monkeypatch):
+    ft.register_plan_lines_source(lambda ctx, dates: [])
     template = f"Your plan day is {TUE_DAY}."
     result, prompts = _run(monkeypatch, vault, tmp_path, NO_LINE_ENTRIES,
-                           ["ack", template])
+                           ["ack", template], as_of="2026-05-01")
     assert result["mode"] == "narration"
     assert "drafts" not in result["verification"]
     assert "PLAN LINES" not in prompts[1]
 
 
-# The narration prompt for a fact set without published lines, measured on the
-# engine before line placeholders existed. A change here changes the prompt of
-# every answer that is not about plan lines.
+# The narration prompt for a turn with no structured line in force, measured
+# on the engine before line placeholders existed (same ledger and question).
+# A change here changes the prompt of every answer not about plan lines.
 NO_LINE_PROMPT_SHA256 = (
-    "635b3efa6138ebbc87c4e365163adf568d295fa8f8f2cffc7551e89fc4fbc13b")
+    "e5847870a1af62d8f4821234b56730b19ed7619f17190b3b7609258a4e0ed898")
 
 
-def no_line_prompt(vault, tmp_path, monkeypatch) -> str:
+def _other_week_only(ctx, dates):
+    return [line for line in LINES if line["date"] not in dates
+            and line["date"] > "2026-06-01"]
+
+
+@pytest.mark.parametrize("source", [None, _other_week_only,
+                                    lambda ctx, dates: []],
+                         ids=["no-source", "no-line-these-dates", "empty"])
+def test_the_prompt_without_structured_lines_is_byte_identical(
+        vault, tmp_path, monkeypatch, source):
+    ft.register_plan_lines_source(source)
     template = f"Your plan day is {TUE_DAY}."
     _, prompts = _run(monkeypatch, vault, tmp_path, NO_LINE_ENTRIES,
-                      ["ack", template])
-    return prompts[1]
+                      ["ack", template], as_of=None)
+    assert hashlib.sha256(prompts[1].encode()).hexdigest() == (
+        NO_LINE_PROMPT_SHA256)
 
 
-def test_the_prompt_without_lines_is_byte_identical(vault, tmp_path,
-                                                    monkeypatch):
-    prompt = no_line_prompt(vault, tmp_path, monkeypatch)
-    assert hashlib.sha256(prompt.encode()).hexdigest() == NO_LINE_PROMPT_SHA256
-
-
-# The same turn with the lines published: the base prompt plus one guidance
-# block in the per-turn tail. Pinned so any later edit to it is deliberate.
+# The same turn with structured lines in force: the base prompt plus the
+# dose-status fact and one guidance block. Pinned so a later edit is
+# deliberate.
 LINE_PROMPT_SHA256 = (
-    "3ee4d51c72158ea77edce0f28c0c539ef590d134c0d6971d4d693c7eb794bbf1")
+    "651b287babe8b1935211843b176bed110bc687db1af43b6dcd90cfb365bd8e29")
 
 
-def test_the_prompt_with_lines_adds_only_the_guidance(vault, tmp_path,
-                                                      monkeypatch):
-    base = no_line_prompt(vault, tmp_path, monkeypatch)
+def test_the_prompt_with_lines_adds_only_the_guidance_and_status(
+        vault, tmp_path, monkeypatch):
     template = f"Your plan day is {TUE_DAY}."
     _, prompts = _run(monkeypatch, vault, tmp_path, PLAN_ENTRIES,
                       ["ack", template])
     prompt = prompts[1]
-    guidance = ft.plan_lines_guidance(FACTS)
-    head, _, rest = prompt.partition(guidance + "\n\n")
-    assert rest and prompt.count("PLAN LINES") == 1
-    assert base.startswith(head)
+    assert prompt.count("PLAN LINES") == 1
+    assert ft.PLAN_DOSE_STATUS_SENTENCE in prompt
     assert hashlib.sha256(prompt.encode()).hexdigest() == LINE_PROMPT_SHA256
+
+
+def test_the_engine_declares_the_capability_and_its_api_exists():
+    import health_advisor
+    assert "plan_line_drafts" in health_advisor.CAPABILITIES
+    for name in ("register_plan_lines_source", "register_draft_policy",
+                 "PLAN_LINE_FIGURE_REASON", "DRAFT_SUGGESTION_MARK",
+                 "PLAN_DOSE_STATUS_SENTENCE"):
+        assert hasattr(ft, name), name

@@ -55,6 +55,7 @@ import threading
 import time
 import uuid
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from urllib.parse import quote
 from pathlib import Path
 
@@ -64,6 +65,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from . import build_info
 from . import db
 from . import chat
 from .context import VaultContext
@@ -740,6 +742,19 @@ def _corpus_status(corpus_path: str | None) -> dict:
     return {"corpus_configured": True, "corpus_version": version}
 
 
+# What this server accepts that an older one does not, as short stable tokens
+# on /health:
+#   history_backfill_slack_day -- the history-backfill lane accepts a daily
+#     total or statistic exactly DAILY_TOTAL_REPULL_WINDOW_DAYS before the
+#     pull (an older server refuses that day), so a client may end its history
+#     backfill one day later.
+#   history_waiting_hold -- /v1/ingest takes an optional `history_waiting`
+#     list and keeps the first-history compaction hold while it names types
+#     still owed (an older server's strict parser refuses the unknown field
+#     with 400, so a client sends it only when it sees this token).
+CAPABILITIES = ("history_backfill_slack_day", "history_waiting_hold")
+
+
 def _health(ctx, corpus_path: str | None = None):
     _refresh_file_secret()
     conn = ctx.read_only()
@@ -773,6 +788,16 @@ def _health(ctx, corpus_path: str | None = None):
             # (date_of_birth). A phone that does not see the key must not send
             # it, because an older server would refuse the unknown field.
             "characteristics_supported": True,
+            # Which engine build is answering (downstream #696): the package
+            # version plus a short source revision when known, computed once
+            # at import (build_info). A client whose capability flags did not
+            # change can still see that the server was upgraded. Public
+            # already: the engine's source is published; no path or host.
+            "engine_build": build_info.ENGINE_BUILD,
+            # Explicit, additive capability tokens: a client gates a feature
+            # on its token being present, never on parsing engine_build, and
+            # an older client ignores the list. Tokens are only ever added.
+            "capabilities": list(CAPABILITIES),
             "openrouter_api_key_source": llm.OPENROUTER_API_KEY_SOURCE,
             **_corpus_status(corpus_path)}
     if payload["workout_elevation_supported"]:
@@ -997,14 +1022,32 @@ _BACKFILL_SKIP_DETAIL = {
         "vault declares imported history (history_imported_through); a "
         "backfill is not written into it (#696)"),
     "backfill_inside_window": (
-        "day is inside the re-pull window; a live re-pull settles it, a "
-        "backfill does not (#696)"),
+        "day is inside the live catch-up (re-pull window minus its slack "
+        "day); a live re-pull settles it, a backfill does not (#696)"),
     "backfill_existing_skip": (
         "a daily total already exists for this day; a backfill never "
         "overwrites (#696)"),
     "backfill_not_settled": (
         "a backfill accepts settled totals only (#696)"),
 }
+
+
+# #696: the history lane refuses a day the client's LIVE catch-up still covers,
+# because a backfill row is written `settled` and a settled total is immutable
+# (#501 skips a later live re-pull of it): accepted inside the catch-up, an
+# early history statistic would freeze a day Apple is still revising, and the
+# fresher live total that follows would be dropped. That catch-up is the
+# re-pull window minus its slack day (see DAILY_TOTAL_REPULL_WINDOW_DAYS), so
+# the lane takes lag >= DAILY_TOTAL_REPULL_WINDOW_DAYS. Refusing the slack day
+# too left the day exactly that many days back covered by neither lane: the
+# live catch-up stops a day short of it and the history lane refused it, so it
+# kept a raw per-source sum (#696). The slack day is reached by the live lane
+# only through the reference client's zone-travel stamp, and then either
+# arrival order keeps Apple's total: live first, the backfill is an
+# existing-day skip; backfill first, the live re-pull is a settled skip.
+def _backfill_inside_live_catchup(row: dict) -> bool:
+    lag = db.daily_total_lag_days(row["queried_at"], row["local_date"])
+    return lag < DAILY_TOTAL_REPULL_WINDOW_DAYS
 
 
 # #696 E3: the reasons a backfill daily STATISTIC can be refused. A statistic
@@ -1020,7 +1063,7 @@ def _backfill_stat_skip_reason(conn, row: dict, history: str | None) -> str | No
     """The reason a backfill daily statistic is refused, or None when accepted."""
     if history is not None:
         return "backfill_history_vault"
-    if db.daily_total_lag_days(row["queried_at"], row["local_date"]) <= DAILY_TOTAL_REPULL_WINDOW_DAYS:
+    if _backfill_inside_live_catchup(row):
         return "backfill_inside_window"
     existing = conn.execute(
         "SELECT 1 FROM hk_daily_stats WHERE metric = ? AND local_date = ?",
@@ -1035,7 +1078,7 @@ def _backfill_skip_reason(conn, row: dict, history: str | None) -> str | None:
     """The reason a backfill point is refused, or None when it is accepted."""
     if history is not None:
         return "backfill_history_vault"
-    if db.daily_total_lag_days(row["queried_at"], row["local_date"]) <= DAILY_TOTAL_REPULL_WINDOW_DAYS:
+    if _backfill_inside_live_catchup(row):
         return "backfill_inside_window"
     existing = conn.execute(
         "SELECT 1 FROM hk_daily_totals WHERE metric = ? AND local_date = ?",
@@ -1204,6 +1247,9 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
     # #696 E2: a backfill batch is filtered point by point (below) instead of
     # by the whole-batch guards; `parsed` only ever carries daily totals here.
     is_backfill = parsed["history_backfill"]
+    # The optional history_waiting signal's answer; stays None (and the
+    # response carries no history_hold key) when the client sent no signal.
+    history_hold: dict | None = None
     backfill_rows: list[dict] = []
     backfill_skips = {reason: 0 for reason in BACKFILL_SKIP_REASONS}
     backfill_stat_rows: list[dict] = []
@@ -1431,6 +1477,12 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
             # records" means before this batch.
             if parsed["records"]:
                 vault.mark_initial_history_started(conn, db.utcnow_iso())
+            # A hold start a skewed clock dated in the future is brought back
+            # to now (a start in the past is never touched).
+            vault.clamp_future_hold_start(conn, datetime.now(timezone.utc))
+            if parsed["history_waiting"] is not None:
+                history_hold = _record_history_waiting(
+                    conn, parsed["history_waiting"])
             compacted_through = vault.frozen_through(conn)
 
             # A tombstone is durable before the add filter is evaluated. A
@@ -1947,10 +1999,41 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
             "routes_empty": routes_empty,
             "routes_deleted": routes_deleted,
         })
+    if history_hold is not None:
+        response["history_hold"] = history_hold
     if refused_samples or refused_deletions:
         return _compacted_refusal(response, compacted_through,
                                   refused_samples, refused_deletions)
     return JSONResponse(response)
+
+
+def _record_history_waiting(conn, signal: dict) -> dict:
+    """Apply a batch's history_waiting signal to the vault's compaction hold.
+
+    Only types whose samples compaction can freeze (a metric outside
+    ``vault.VAULT_RAW_SERIES``) count as waiting: workouts, routes and the
+    always-raw series are never frozen, so waiting on them needs no hold, and
+    a list naming only such types reads as "nothing freezable waiting",
+    exactly like an empty list. A malformed signal is ignored whole and does
+    not refresh an earlier report. The answer says which of the three the
+    report was, the hold state, and, while the hold is active, when it ends if
+    nothing changes. It carries no type names and no dates from the client.
+    """
+    now = datetime.now(timezone.utc)
+    if not signal["valid"]:
+        answer = {"state": vault.initial_history_hold(conn, now),
+                  "recorded": False, "report": "malformed"}
+    else:
+        holdable = [name for name in signal["types"]
+                    if hk_parse.type_metrics(name) - vault.VAULT_RAW_SERIES]
+        state = vault.record_history_waiting(conn, now, bool(holdable))
+        answer = {"state": state,
+                  "recorded": state in vault.HISTORY_HOLD_ACTIVE,
+                  "report": "waiting" if holdable else "nothing_freezable",
+                  "waiting_types": len(holdable),
+                  "ignored_types": signal["ignored"]}
+    answer["until"] = vault.initial_history_hold_until(conn, now)
+    return answer
 
 
 def _compacted_refusal(response: dict, through: str, samples: list[dict],

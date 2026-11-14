@@ -12,8 +12,9 @@ wins over the sum of raw samples, including when the total arrives late for a
 day whose samples are already stored and when a provisional total is replaced.
 Those cases are written out by hand below, through the real ingest route.
 
-The cost oracle is a count of SQLite VM steps at 1,000 and 10,000 stored
-totals, never wall-clock, so it cannot flake on a loaded machine.
+The cost oracle is the DIFFERENCE in SQLite VM steps between 1,000 and 10,000
+stored totals on one library, never wall-clock and never an absolute count, so
+it cannot flake on a loaded machine or move with the SQLite release.
 """
 from __future__ import annotations
 
@@ -131,12 +132,17 @@ def _vm_steps_for_one_pair(tmp_path, n):
 
 
 def test_one_pair_recompute_cost_does_not_grow_with_stored_totals(tmp_path):
-    small = _vm_steps_for_one_pair(tmp_path, 1_000)
-    large = _vm_steps_for_one_pair(tmp_path, 10_000)
-    # A primary-key lookup costs the same number of VM steps at any table
-    # size; a scan of 9,000 further rows costs tens of thousands more. The
-    # slack absorbs planner noise, not a scan.
-    assert large <= small + 200, (small, large)
+    small_rows, large_rows = 1_000, 10_000
+    small = _vm_steps_for_one_pair(tmp_path, small_rows)
+    large = _vm_steps_for_one_pair(tmp_path, large_rows)
+    # Never an absolute step count: counts and plans differ between SQLite
+    # releases. Both runs share one library, so only their difference is
+    # asserted. A scan of hk_daily_totals costs at least one VM step per
+    # stored row in every release (a Next per row; several in practice), so
+    # 9,000 further rows add at least 9,000 steps. A primary-key lookup adds
+    # none. A tenth of a step per added row is room for planner noise and
+    # cannot hold a scan.
+    assert large - small < (large_rows - small_rows) // 10, (small, large)
 
 
 def test_named_pairs_are_the_only_rows_written(conn):
@@ -246,3 +252,119 @@ def test_a_replaced_total_replaces_the_daily_sum(conn, vault, monkeypatch):
     body = _post(client, totals=[_total(DAY, 1.0, "settled")])
     assert body["daily_totals_skipped_settled"] == 1
     assert _dm(conn) == (2, 7250.0, "apple_consolidated")
+
+
+# ------------------------------------------------- attacks on the narrowing
+# Each case below is a way a (metric, date) pair could carry a consolidated
+# total that must be applied while the batch's touched set fails to name it.
+# Every one is driven through the ingest route, and every one gives the same
+# answer on the tree before the narrowing: the narrowing changes cost, never
+# which figure stands.
+DIST = "HKQuantityTypeIdentifierDistanceWalkingRunning"
+
+
+def _sample(uuid, tid, start, end, value, unit):
+    return {"kind": "quantity", "hk_uuid": uuid, "type_identifier": tid,
+            "start": start, "end": end, "value": value, "unit": unit,
+            "source_revision": REVISION}
+
+
+def test_deleting_the_last_raw_sample_of_a_totalled_day_keeps_the_total(
+        conn, vault, monkeypatch):
+    client = _client(vault, monkeypatch)
+    _post(client, samples=[_step("x-1", DAY, 9, 4000.0),
+                           _step("x-2", DAY, 15, 4100.0)])
+    _post(client, totals=[_total(DAY, 7777.0, "settled")])
+    _post(client, deletions=[{"type_identifier": STEPS, "hk_uuid": "x-1"}])
+    assert _dm(conn) == (1, 7777.0, "apple_consolidated")
+    # The last raw sample goes in a deletions-only batch: the day's records
+    # row disappears, and the total must come straight back with count 0.
+    _post(client, deletions=[{"type_identifier": STEPS, "hk_uuid": "x-2"}])
+    assert _dm(conn) == (0, 7777.0, "apple_consolidated")
+    # A sample redelivered after its tombstone does not resurrect a raw sum.
+    _post(client, samples=[_step("x-3", DAY, 18, 50.0)])
+    assert _dm(conn) == (1, 7777.0, "apple_consolidated")
+
+
+def test_a_settled_skip_beside_a_written_total_applies_only_the_write(
+        conn, vault, monkeypatch):
+    """A re-pull of a settled day is dropped before the touched set is built;
+    the provisional day in the same batch is still named and applied."""
+    other = "2026-10-21"
+    client = _client(vault, monkeypatch)
+    _post(client, samples=[_step("k-1", DAY, 9, 100.0),
+                           _step("k-2", other, 9, 200.0)])
+    _post(client, totals=[_total(DAY, 5000.0, "settled")])
+    body = _post(client, totals=[_total(DAY, 1.0, "settled"),
+                                 _total(other, 6000.0, "provisional")])
+    assert body["daily_totals_skipped_settled"] == 1
+    assert _dm(conn) == (1, 5000.0, "apple_consolidated")
+    assert _dm(conn, other) == (1, 6000.0, "apple_consolidated")
+
+
+def test_samples_straddling_local_midnight_leave_both_days_right(
+        conn, vault, monkeypatch):
+    """A sample is dated by its start: one that starts the evening before a
+    totalled day touches the day before, one that starts late on it touches
+    the totalled day itself. Either way the total stands."""
+    before, after = "2026-10-19", "2026-10-21"
+    client = _client(vault, monkeypatch)
+    _post(client, totals=[_total(DAY, 9000.0, "settled")])
+    _post(client, samples=[
+        _sample("mn-1", STEPS, f"{before}T23:55:00-04:00",
+                f"{DAY}T00:10:00-04:00", 300.0, "count"),
+        _sample("mn-2", STEPS, f"{DAY}T23:55:00-04:00",
+                f"{after}T00:10:00-04:00", 400.0, "count")])
+    assert _dm(conn, before) == (1, 300.0, "records")
+    assert _dm(conn) == (1, 9000.0, "apple_consolidated")
+    assert _dm(conn, after) is None
+
+
+def test_a_dst_change_day_keeps_its_total(conn, vault, monkeypatch):
+    """Both 01:30s of a fall-back night belong to the same local day."""
+    dst = "2026-11-01"
+    client = _client(vault, monkeypatch)
+    _post(client, totals=[_total(dst, 2500.0, "provisional",
+                                 "2026-11-02T09:00:00-05:00")])
+    _post(client, samples=[
+        _sample("dst-1", STEPS, f"{dst}T01:30:00-04:00",
+                f"{dst}T01:40:00-04:00", 900.0, "count"),
+        _sample("dst-2", STEPS, f"{dst}T01:30:00-05:00",
+                f"{dst}T01:40:00-05:00", 800.0, "count"),
+        _sample("dst-3", STEPS, f"{dst}T01:50:00-04:00",
+                f"{dst}T01:10:00-05:00", 700.0, "count")])
+    assert _dm(conn, dst) == (3, 2500.0, "apple_consolidated")
+
+
+def test_a_workout_only_batch_keeps_a_totalled_distance_day(
+        conn, vault, monkeypatch):
+    """A workout re-derives its day's walking/running distance (workout-window
+    arbitration) without carrying a sample; that pair is named, so its
+    consolidated total is re-applied over the re-derived sum."""
+    client = _client(vault, monkeypatch)
+    _post(client, samples=[
+        _sample("dd-1", DIST, f"{DAY}T07:00:00-04:00",
+                f"{DAY}T07:20:00-04:00", 1.1, "mi"),
+        _sample("dd-2", DIST, f"{DAY}T07:20:00-04:00",
+                f"{DAY}T07:40:00-04:00", 1.2, "mi")])
+    _post(client, totals=[{"type_identifier": DIST, "local_date": DAY,
+                           "value": 2.0, "unit": "mi", "interval": "day",
+                           "state": "settled",
+                           "queried_at": "2026-10-31T09:00:00-04:00"}])
+    assert _dm(conn, metric="distance_walking_running") == (
+        2, 2.0, "apple_consolidated")
+    _seq[0] += 1
+    resp = client.post(
+        "/v1/ingest", headers={"x-health-secret": "hk-secret"}, json={
+            "protocol_version": 1, "device": DEVICE, "app_version": "1.0",
+            "batch_id": f"scope-{_seq[0]}", "batch_sequence": _seq[0],
+            "sent_at": "2026-10-31T13:00:00Z", "anchors": [], "samples": [],
+            "deletions": [], "workouts": [{
+                "hk_uuid": "wk-1",
+                "workout_activity_type": "HKWorkoutActivityTypeRunning",
+                "start": f"{DAY}T07:00:00-04:00",
+                "end": f"{DAY}T07:40:00-04:00", "duration_min": 40.0,
+                "distance_mi": 2.3, "source_revision": REVISION}]})
+    assert resp.status_code == 200, resp.text
+    assert _dm(conn, metric="distance_walking_running") == (
+        2, 2.0, "apple_consolidated")

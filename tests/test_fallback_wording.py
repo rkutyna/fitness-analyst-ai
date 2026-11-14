@@ -25,6 +25,7 @@ KNOWN_REASONS = [
     ("answer truncated", "cut off"),
     ("digit outside placeholder", "number I couldn't trace"),
     (fact_template.NUMBER_WORD_REASON, "number I couldn't trace"),
+    (fact_template.PLAN_LINE_FIGURE_REASON, "number I couldn't trace"),
     (fact_template.ADVICE_QUANTITY_REASON, "amount"),
     ("ask answer has no tool-call ledger", "didn't look anything up"),
     (steering.REASON, "wandered away"),

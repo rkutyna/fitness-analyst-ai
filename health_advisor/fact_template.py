@@ -2683,7 +2683,11 @@ def unbacked_quantities(text: str, facts: dict[str, dict] | None = None, *,
     removed, or the inside of one advice slot. See the rule above.
     """
     remaining = text or ""
-    if strength_or_plan_context(question, facts):
+    # With published plan lines in the fact set the exemption is off: a
+    # planned prescription reaches the user only through its line's
+    # placeholder, and new work only through a draft slot (see below).
+    if (strength_or_plan_context(question, facts)
+            and not carries_plan_lines(facts)):
         remaining = _PRESCRIPTION_RE.sub(" ", remaining)
     remaining = _strip_scale_phrases(remaining, facts)
     found = [match.group(0) for match in _DIGIT_QUANTITY_RE.finditer(remaining)]
@@ -2696,6 +2700,267 @@ def unbacked_quantities(text: str, facts: dict[str, dict] | None = None, *,
             continue
         found.append(span)
     return found
+
+
+# --- Published plan lines: the line placeholder and the draft slot ----------
+#
+# A host plan tool may publish a session's exercise lines as declared facts,
+# id ``plan/<date>/line/<n>`` (or ``plan/<date>/session/<k>/line/<n>``), each
+# valued with the whole line as Python wrote it ("3 × 10 goblet squat
+# (25 lb)"). Such a line is an ordinary declared fact: the model cites its key
+# and Python substitutes the value, so the planned sets, reps and load are
+# Python's.
+#
+# The prescription exemption above used to admit a sets/reps figure the model
+# typed whenever the plan was in context, without checking it against
+# anything, so "Do four sets of ten goblet squats." was narrated beside a
+# published "3 × 10" line. Judging WHICH line a typed figure is about means
+# reading English for its subject, and that does not converge. So nothing is
+# read from prose here. When the fact set carries any published plan line:
+#
+#   1. a planned prescription reaches the user only through that line's
+#      placeholder;
+#   2. every sets/reps/rounds/seconds/load figure the model types, in prose or
+#      inside an advice slot, is refused (``unbacked_quantities`` no longer
+#      exempts it, and the scan names the reason ``PLAN_LINE_FIGURE_REASON``);
+#   3. work the plan does not contain goes in a draft slot,
+#      ``{draft:exercise=NAME|sets=N|reps=N}`` (``hold=N`` seconds instead of
+#      reps, or the exercise alone). The model contributes typed fields and
+#      Python writes the words: the host's registered draft policy decides
+#      whether NAME names any published line (then the draft is refused),
+#      bounds the figures, and returns the line in Python's spelling, which is
+#      rendered with ``DRAFT_SUGGESTION_MARK`` beside it. A draft never carries
+#      a load: the slot has no field for one.
+#
+# A draft that is malformed or refused is dropped when it stands as its own
+# sentence or line (the answer reads correctly without it); written inside a
+# sentence, it refuses the whole answer, since the sentence would read wrong
+# with a hole in it. With no published line in the fact set none of this
+# applies: ``{draft:...}`` is then an unknown placeholder, as it always was.
+_PLAN_LINE_KEY_RE = re.compile(
+    r"^(?P<base>pub:plan/.+?/line/\d+)(?P<rest>/part/(?P<part>\d+)|/withheld)?$")
+_PLAN_LINE_FAMILY_RE = re.compile(r"^pub:plan/.+?/line/\d+(?:/|$)")
+_DRAFT_PREFIX = "draft:"
+PLAN_LINE_FIGURE_REASON = ("prescription figure typed in an answer that "
+                           "carries published plan lines")
+DRAFT_REASON_PREFIX = "draft slot refused"
+DRAFT_SUGGESTION_MARK = "a suggestion, not in your plan"
+_DRAFT_FIELD_RE = re.compile(r"^\s*([a-z]+)\s*=\s*(.*?)\s*$", re.IGNORECASE)
+_DRAFT_FIELDS = ("exercise", "sets", "reps", "hold")
+_DRAFT_NAME_RE = re.compile(r"[A-Za-z][A-Za-z' \-]{0,39}")
+_DRAFT_NAME_MAX_WORDS = 5
+_DRAFT_COUNT_RE = re.compile(r"\d{1,3}")
+_BULLET_ONLY_RE = re.compile(r"[ \t]*(?:[-*•][ \t]*)?")
+_SENTENCE_END_BEFORE_RE = re.compile(r"[.!?][\"')\]”’]*[ \t]+$")
+
+_draft_policy = None
+
+
+def register_draft_policy(policy) -> None:
+    """Install the host's judgement over a draft slot (``None`` removes it).
+
+    ``policy(exercise, sets, reps, hold, lines)`` receives the slot's typed
+    fields (``sets``/``reps``/``hold`` are ints or ``None``) and the text of
+    every published plan line, and returns ``(text, "")`` with the draft line
+    in the host's own spelling, or ``(None, reason)``. With no policy every
+    draft is refused: the engine cannot tell an exercise from a line by
+    itself.
+    """
+    global _draft_policy
+    _draft_policy = policy
+
+
+def carries_plan_lines(facts: dict[str, dict] | None) -> bool:
+    """Whether the fact set holds any published plan line (or its marker)."""
+    return any(isinstance(key, str) and _PLAN_LINE_FAMILY_RE.match(key)
+               for key in (facts or {}))
+
+
+def plan_line_texts(facts: dict[str, dict] | None) -> list[str | None]:
+    """Each published plan line's text, a split line's parts joined in order;
+    ``None`` for a line the host could publish only as a withheld marker."""
+    parts: dict[str, list[tuple[int, str | None]]] = {}
+    for key, fact in (facts or {}).items():
+        match = _PLAN_LINE_KEY_RE.match(key) if isinstance(key, str) else None
+        if not match:
+            continue
+        if match.group("rest") == "/withheld":
+            parts.setdefault(match.group("base"), []).append((0, None))
+            continue
+        value = fact.get("value") if isinstance(fact, dict) else None
+        index = int(match.group("part") or 0)
+        parts.setdefault(match.group("base"), []).append(
+            (index, value if isinstance(value, str) else None))
+    lines: list[str | None] = []
+    for base in sorted(parts):
+        pieces = sorted(parts[base], key=lambda item: item[0])
+        if any(text is None for _, text in pieces):
+            lines.append(None)
+        else:
+            lines.append(" ".join(text for _, text in pieces))
+    return lines
+
+
+def parse_draft(content: str) -> tuple[dict | None, str]:
+    """The typed fields of one draft slot's contents, or a reason it is not one.
+
+    ``exercise=NAME`` is required: letters, spaces, hyphens and apostrophes,
+    at most five words. ``sets=N`` comes with exactly one of ``reps=N`` or
+    ``hold=N`` (seconds), each a whole number written in digits, or no figure
+    is given at all. Fields are separated by ``|``, in any order, once each.
+    """
+    fields: dict[str, str] = {}
+    for part in str(content or "").split("|"):
+        match = _DRAFT_FIELD_RE.match(part)
+        name = match.group(1).lower() if match else ""
+        if name not in _DRAFT_FIELDS:
+            return None, f"unreadable field {part.strip()!r}"
+        if name in fields:
+            return None, f"field {name} given twice"
+        fields[name] = match.group(2)
+    exercise = " ".join(fields.get("exercise", "").split())
+    if (not _DRAFT_NAME_RE.fullmatch(exercise)
+            or len(exercise.split()) > _DRAFT_NAME_MAX_WORDS):
+        return None, "exercise must be a short name written in letters"
+    out: dict = {"exercise": exercise}
+    for name in ("sets", "reps", "hold"):
+        if name in fields:
+            if not _DRAFT_COUNT_RE.fullmatch(fields[name]):
+                return None, f"{name} must be a whole number in digits"
+            out[name] = int(fields[name])
+    dosed = {"sets", "reps", "hold"} & set(out)
+    if dosed and ("sets" not in dosed or ("reps" in dosed) == ("hold" in dosed)):
+        return None, "give sets with exactly one of reps or hold, or no figure"
+    return out, ""
+
+
+def resolve_draft(content: str, facts: dict[str, dict] | None
+                  ) -> tuple[str | None, str]:
+    """The text Python renders for one draft slot, or the reason it is refused."""
+    fields, reason = parse_draft(content)
+    if fields is None:
+        return None, reason
+    if conversational_assertion(fields["exercise"], facts):
+        return None, "exercise field states a claim"
+    lines = plan_line_texts(facts)
+    if any(text is None for text in lines):
+        # One line cannot be read, so Python cannot show the draft names none.
+        return None, "a withheld plan line cannot be compared"
+    if _draft_policy is None:
+        return None, "no draft policy is registered"
+    try:
+        text, why = _draft_policy(fields["exercise"], fields.get("sets"),
+                                  fields.get("reps"), fields.get("hold"),
+                                  tuple(lines))
+    except Exception:          # a host defect refuses the draft, never passes it
+        return None, "draft policy failed"
+    if (not isinstance(text, str) or not text.strip()
+            or len(text) > _DECLARED_MAX_TEXT
+            or any(ord(char) < 32 for char in text)
+            or "{" in text or "}" in text):
+        return None, str(why or "draft policy refused it")
+    return text.strip(), ""
+
+
+def _render_draft(template: str, start: int, end: int, text: str) -> str:
+    """Python's words for an accepted draft: a sentence of its own where the
+    slot stands alone ("A suggestion, not in your plan: 2 × 15 glute
+    bridge."), else the line with the mark after it, which reads correctly
+    inside the model's sentence ("finish with 2 × 15 glute bridge (a
+    suggestion, not in your plan)")."""
+    if _draft_drop_span(template, start, end) is not None:
+        following = template[end:end + 1]
+        return (DRAFT_SUGGESTION_MARK[:1].upper() + DRAFT_SUGGESTION_MARK[1:]
+                + ": " + text + ("" if following in (".", "!", "?") else "."))
+    rendered = f"{text} ({DRAFT_SUGGESTION_MARK})"
+    if _at_sentence_start(template[:start]):
+        rendered = rendered[:1].upper() + rendered[1:]
+    return rendered
+
+
+def _draft_drop_span(template: str, start: int, end: int) -> tuple[int, int] | None:
+    """The span to delete when the slot at ``start:end`` is dropped, or None
+    when it sits inside a sentence (dropping it would leave a hole)."""
+    line_start = template.rfind("\n", 0, start) + 1
+    line_end = template.find("\n", end)
+    line_end = len(template) if line_end < 0 else line_end
+    before = template[line_start:start]
+    after = template[end:line_end]
+    stop = re.match(r"[.!?]?", after).end()
+    rest = after[stop:]
+    if _BULLET_ONLY_RE.fullmatch(before) and not rest.strip():
+        # Its own line (or list item): the whole line goes.
+        return line_start, min(line_end + 1, len(template))
+    if not (_SENTENCE_END_BEFORE_RE.search(before) or not before.strip()):
+        return None
+    if rest.strip() and not (stop and rest[:1].isspace()):
+        return None
+    if not rest.strip():
+        # Last sentence on the line: take the space before it too.
+        return start - (len(before) - len(before.rstrip(" \t"))), line_end
+    return start, end + stop + (len(rest) - len(rest.lstrip(" \t")))
+
+
+def _at_sentence_start(before: str) -> bool:
+    line = before.rsplit("\n", 1)[-1]
+    return (bool(_BULLET_ONLY_RE.fullmatch(line))
+            or bool(re.search(r"[.!?:][\"')\]”’]*[ \t]+$", line)))
+
+
+def _read_drafts(template: str, facts: dict[str, dict] | None) -> list[dict]:
+    """Every draft slot of ``template``, resolved, in order (lines present)."""
+    drafts = []
+    for match in _PLACEHOLDER_RE.finditer(template):
+        token = match.group(1)
+        if not token.startswith(_DRAFT_PREFIX):
+            continue
+        text, reason = resolve_draft(token[len(_DRAFT_PREFIX):], facts)
+        drafts.append({
+            "slot": token, "start": match.start(), "end": match.end(),
+            "text": text, "reason": reason,
+            "drop": (None if text is not None
+                     else _draft_drop_span(template, match.start(),
+                                           match.end())),
+        })
+    return drafts
+
+
+def prescription_spans(text: str) -> list[str]:
+    """The prescription-shaped spans of ``text`` ("four sets of ten", "3x10"),
+    for the repair turn's wording only; they decide nothing."""
+    return [match.group(0).strip()
+            for match in _PRESCRIPTION_RE.finditer(text or "")]
+
+
+def plan_lines_guidance(facts: dict[str, dict]) -> str:
+    """Tell the model how plan lines and draft slots work, when lines exist."""
+    if not carries_plan_lines(facts):
+        return ""
+    example = next((key for key in sorted(facts)
+                    if _PLAN_LINE_KEY_RE.match(key)
+                    and not key.endswith("/withheld")), None)
+    if example is None:
+        example = next(key for key in sorted(facts)
+                       if _PLAN_LINE_FAMILY_RE.match(key))
+    return _PLAN_LINES_GUIDANCE_TEMPLATE % example
+
+
+_PLAN_LINES_GUIDANCE_TEMPLATE = (
+    "PLAN LINES: this answer carries the plan's own exercise lines (keys "
+    "with `/line/` in them, for example {%s}). Each one renders as the whole "
+    "planned line, its sets, reps and weight included. For an exercise in "
+    "the plan, cite its line key and type no figure of your own. In this "
+    "answer the allowance above for writing a strength prescription "
+    "yourself does not apply: sets, reps, rounds, seconds or weights you "
+    "type, in prose or in an advice slot, are refused. To propose work that "
+    "is NOT in the plan (an extra exercise, a warm-up or rehab move), write "
+    "one draft slot per exercise: {draft:exercise=NAME|sets=N|reps=N}, or "
+    "hold=N (seconds) in place of reps, or {draft:exercise=NAME} with no "
+    "figures. NAME must be an exercise that no published line names, and a "
+    "draft has no weight. Python checks the draft, writes it out in its own "
+    "words, and marks it to the user as outside their plan, so place it "
+    "where a short phrase naming the exercise reads naturally."
+)
 
 
 def scan_template(template: str, facts: dict[str, dict], *,
@@ -2720,10 +2985,22 @@ def scan_template(template: str, facts: dict[str, dict], *,
     citation_keys = []
     keys = []
     advice_errors = []
+    advice_contents: list[str] = []
     unbacked_advice: list[str] = []
     prose = _PLACEHOLDER_RE.sub(" ", text)
+    # Draft slots exist only beside published plan lines; anywhere else a
+    # ``{draft:...}`` token stays an unknown placeholder, as before.
+    plan_lines = carries_plan_lines(facts)
+    drafts = _read_drafts(text, facts) if plan_lines else []
+    draft_errors = [f"{DRAFT_REASON_PREFIX}: {draft['reason']}"
+                    for draft in drafts
+                    if draft["text"] is None and draft["drop"] is None]
     for match in matches:
         token = match.group(1)
+        if plan_lines and token.startswith(_DRAFT_PREFIX):
+            continue
+        if token.startswith(_ADVICE_PREFIX):
+            advice_contents.append(token[len(_ADVICE_PREFIX):])
         if token.startswith(_CITE_PREFIX):
             if token in (facts or {}):
                 citation_keys.append(token)
@@ -2759,16 +3036,36 @@ def scan_template(template: str, facts: dict[str, dict], *,
     unbacked_prose = (unbacked_quantities(prose, facts, question=question)
                       if unbacked_numbers else [])
     unbacked = unbacked_advice + unbacked_prose
+    # A typed prescription beside published lines is refused under its own
+    # name, so the repair turn is pointed at the line placeholders and the
+    # draft slot rather than told only that a number was found.
+    plan_line_figure = bool(
+        plan_lines and unbacked_numbers and (unbacked or digits)
+        and any(_PRESCRIPTION_RE.search(part)
+                for part in (prose, *advice_contents)))
     reason = ("malformed placeholder" if malformed else
               advice_errors[0] if advice_errors else
+              draft_errors[0] if draft_errors else
               "unresolvable placeholder" if unresolved else
+              PLAN_LINE_FIGURE_REASON if plan_line_figure else
               "digit outside placeholder" if digits else
               ADVICE_QUANTITY_REASON if unbacked_advice else
               NUMBER_WORD_REASON if unbacked_prose else "")
+    kept_parts, cursor = [], 0
+    for draft in drafts:
+        if draft["drop"] is not None:
+            start, end = draft["drop"]
+            kept_parts.append(text[cursor:max(start, cursor)])
+            cursor = max(cursor, end)
+    kept_text = "".join(kept_parts) + text[cursor:]
+    if not reason and text.strip() and not kept_text.strip():
+        # Nothing but refused drafts: nothing is left to narrate.
+        reason = next(f"{DRAFT_REASON_PREFIX}: {d['reason']}" for d in drafts
+                      if d["drop"] is not None)
     return {
         "ok": (not (malformed or unresolved or digits or advice_errors
-                    or unbacked)
-               and bool(text.strip())),
+                    or unbacked or draft_errors)
+               and bool(kept_text.strip())),
         "unbacked_numbers": unbacked,
         "placeholders": keys,
         "citations": citation_keys,
@@ -2776,6 +3073,11 @@ def scan_template(template: str, facts: dict[str, dict], *,
         "unresolved": unresolved,
         "digits_outside_placeholders": digits,
         "reason": reason,
+        "drafts": [{"slot": d["slot"], "text": d["text"]}
+                   for d in drafts if d["text"] is not None],
+        "dropped_drafts": [{"slot": d["slot"], "reason": d["reason"]}
+                           for d in drafts
+                           if d["text"] is None and d["drop"] is not None],
     }
 
 
@@ -3098,10 +3400,29 @@ def interpolate_template(template: str, facts: dict[str, dict], *,
     out: list[str] = []
     position = 0
     prose = None
+    drafts = ({draft["start"]: draft for draft in _read_drafts(template, facts)}
+              if carries_plan_lines(facts) else {})
     for match in _PLACEHOLDER_RE.finditer(template):
+        draft = drafts.get(match.start())
+        if draft is not None and draft["text"] is None:
+            # A refused draft standing alone: the scan above passed only
+            # because it can go without leaving a hole.
+            start, end = draft["drop"]
+            out.append(template[position:max(start, position)])
+            position = max(position, end)
+            continue
         segment = template[position:match.start()]
         position = match.end()
         token = match.group(1)
+        if draft is not None:
+            rendered = _render_draft(template, match.start(), match.end(),
+                                     draft["text"])
+            before = template[match.start() - 1] if match.start() else ""
+            after = template[position] if position < len(template) else ""
+            out.append(segment)
+            out.append((" " if _touches_letter(before) else "") + rendered
+                       + (" " if _touches_letter(after) else ""))
+            continue
         if token.startswith(_ADVICE_PREFIX):
             out.append(segment)
             out.append(token[len(_ADVICE_PREFIX):].strip())
@@ -3170,4 +3491,5 @@ STEERING_TEXTS: tuple[str, ...] = (
     _COLD_START_GUIDANCE_HEAD,
     _COLD_START_GUIDANCE_LINE % ("...", "..."),
     _RATING_SCALE_GUIDANCE_TEMPLATE % (_RATING_SCALE_PREFIX + "..."),
+    _PLAN_LINES_GUIDANCE_TEMPLATE % (_DECLARED_KEY_PREFIX + "plan/.../line/..."),
 )

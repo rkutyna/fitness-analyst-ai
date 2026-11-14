@@ -407,6 +407,7 @@ def _fallback_reason_sentences() -> dict[str, str]:
         "answer truncated": "My answer was cut off before it was complete.",
         "digit outside placeholder": _FALLBACK_NUMBER,
         fact_template.NUMBER_WORD_REASON: _FALLBACK_NUMBER,
+        fact_template.PLAN_LINE_FIGURE_REASON: _FALLBACK_NUMBER,
         fact_template.ADVICE_QUANTITY_REASON: (
             "My suggestion named an amount that none of your records "
             "support, so I'm not showing it."),
@@ -1692,6 +1693,21 @@ def _fact_template_refusal_detail(template: str, scan: dict,
                 "rounds, seconds) in an answer about strength work or the "
                 "plan may be a number you wrote yourself.")
 
+    if reason == fact_template.PLAN_LINE_FIGURE_REASON:
+        outside = _FACT_TEMPLATE_PLACEHOLDER_RE.sub(" ", template)
+        spans = list(dict.fromkeys(
+            fact_template.prescription_spans(outside)
+            + [str(span) for span in unbacked]))
+        label = "offending span" if len(spans) == 1 else "offending spans"
+        return (f"{reason}; {label}: "
+                + ", ".join(repr(span) for span in spans)
+                + ". For an exercise in the plan, cite its line key instead; "
+                "for work the plan does not contain, use a draft slot; "
+                "otherwise remove the figure.")
+    if reason.startswith(fact_template.DRAFT_REASON_PREFIX):
+        return (reason + ". Correct that draft slot, write it as a sentence "
+                "of its own, or remove it.")
+
     unresolved = [str(key) for key in scan.get("unresolved") or []]
     if unresolved:
         label = ("unresolved placeholder key" if len(unresolved) == 1
@@ -1699,6 +1715,20 @@ def _fact_template_refusal_detail(template: str, scan: dict,
         return f"{reason}; {label}: " + ", ".join(
             repr(key) for key in unresolved)
     return reason or "empty template"
+
+
+def _note_drafts(verification: dict, scan: dict, facts: dict) -> None:
+    """Record the draft slots Python rendered and dropped, beside plan lines.
+
+    Only an answer whose fact set carries published plan lines gains these
+    keys, so every other verification record is unchanged.
+    """
+    from . import fact_template
+
+    if fact_template.carries_plan_lines(facts):
+        verification["drafts"] = [d["text"] for d in scan.get("drafts") or []]
+        verification["dropped_drafts"] = [
+            d["reason"] for d in scan.get("dropped_drafts") or []]
 
 
 def _answer_reason(ledger: list, scan: dict) -> str:
@@ -3137,6 +3167,9 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     samples_guidance = fact_template.samples_status_guidance(facts)
     declared_guidance = fact_template.declared_facts_guidance(facts)
     rating_scale_guidance = fact_template.rating_scale_guidance(facts)
+    # Empty unless the fact set carries published plan lines, so every other
+    # answer's prompt is unchanged byte for byte.
+    plan_lines_guidance = fact_template.plan_lines_guidance(facts)
     # Prompt-cache layout (health_advisor#304). This call is deliberately a
     # FRESH, tool-less prompt, not a continuation of the gather transcript,
     # and its question-independent instruction block leads so that block is
@@ -3163,6 +3196,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
         # set, never in the cacheable head (#304; downstream issue #578 made
         # most turns carry declared facts).
         + (declared_guidance + "\n\n" if declared_guidance else "")
+        + (plan_lines_guidance + "\n\n" if plan_lines_guidance else "")
         + "CLOSED FACT SET (Python ledger facts for this answer only):\n" +
         fact_template.render_fact_set(facts))
     final_status_before = llm.last_loop_status()
@@ -3212,6 +3246,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     }
     verification.update(_ask_fact_counters(
         question, facts, figure_facts, scan, withheld_fact_keys))
+    _note_drafts(verification, scan, facts)
     interpolated = fact_template.interpolate_template(
         template, facts, advice_quantities=advice_quantities)
     if interpolated is not None:
@@ -3295,6 +3330,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
         verification["ok"] and not scan["placeholders"]
         and not scan.get("citations")
         and not scan["advice_quantities"]
+        and not scan.get("drafts")
         and interpolated is not None and has_gathered_data
     )
     if (verification["ok"] and interpolated is not None
@@ -3354,6 +3390,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     }
     retry_verification.update(_ask_fact_counters(
         question, facts, figure_facts, retry_scan, withheld_fact_keys))
+    _note_drafts(retry_verification, retry_scan, facts)
     retry_interpolated = fact_template.interpolate_template(
         retry_template, facts, advice_quantities=retry_advice_quantities)
     if retry_interpolated is not None:
@@ -3420,7 +3457,8 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     if (retry_verification["ok"] and retry_interpolated is not None
             and not retry_scan["placeholders"]
             and not retry_scan.get("citations")
-            and not retry_scan["advice_quantities"]):
+            and not retry_scan["advice_quantities"]
+            and not retry_scan.get("drafts")):
         grounded, reason = _empty_narration_is_grounded(
             ctx, retry_interpolated, as_of, question=question, ledger=ledger,
             facts=facts, resolved_window=resolved_window,

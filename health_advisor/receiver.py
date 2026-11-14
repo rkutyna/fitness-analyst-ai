@@ -1477,6 +1477,9 @@ def _healthkit_ingest(ctx, request: Request, raw: bytes,
             # records" means before this batch.
             if parsed["records"]:
                 vault.mark_initial_history_started(conn, db.utcnow_iso())
+            # A hold start a skewed clock dated in the future is brought back
+            # to now (a start in the past is never touched).
+            vault.clamp_future_hold_start(conn, datetime.now(timezone.utc))
             if parsed["history_waiting"] is not None:
                 history_hold = _record_history_waiting(
                     conn, parsed["history_waiting"])
@@ -1999,21 +2002,24 @@ def _record_history_waiting(conn, signal: dict) -> dict:
 
     Only types whose samples compaction can freeze (a metric outside
     ``vault.VAULT_RAW_SERIES``) count as waiting: workouts, routes and the
-    always-raw series are never frozen, so waiting on them needs no hold. A
-    malformed signal is ignored whole. The answer names the hold state and,
-    while the hold is active, when it ends if nothing changes. It carries no
-    type names and no dates from the client.
+    always-raw series are never frozen, so waiting on them needs no hold, and
+    a list naming only such types reads as "nothing freezable waiting",
+    exactly like an empty list. A malformed signal is ignored whole and does
+    not refresh an earlier report. The answer says which of the three the
+    report was, the hold state, and, while the hold is active, when it ends if
+    nothing changes. It carries no type names and no dates from the client.
     """
     now = datetime.now(timezone.utc)
     if not signal["valid"]:
-        state = vault.initial_history_hold(conn, now)
-        answer = {"state": state, "recorded": False, "reason": "malformed"}
+        answer = {"state": vault.initial_history_hold(conn, now),
+                  "recorded": False, "report": "malformed"}
     else:
         holdable = [name for name in signal["types"]
                     if hk_parse.type_metrics(name) - vault.VAULT_RAW_SERIES]
         state = vault.record_history_waiting(conn, now, bool(holdable))
         answer = {"state": state,
                   "recorded": state in vault.HISTORY_HOLD_ACTIVE,
+                  "report": "waiting" if holdable else "nothing_freezable",
                   "waiting_types": len(holdable),
                   "ignored_types": signal["ignored"]}
     answer["until"] = vault.initial_history_hold_until(conn, now)

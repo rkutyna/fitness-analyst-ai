@@ -175,22 +175,21 @@ def test_waiting_signal_keeps_the_hold_past_day_14_and_the_old_point_lands(
     assert _hrv_rows(vault_path) == 3
 
 
-def test_until_names_the_ceiling_while_waiting_and_day_14_otherwise(
+def test_until_inside_day_14_is_day_14_whether_or_not_types_wait(
         client, vault_path):
+    """A report on day 0 goes stale before day 14, so it does not move the
+    end: only reports that keep arriving do (see the freshness tests)."""
     r = _fresh(client, vault_path, history_waiting=[HRV])
     conn = db.connect(vault_path, read_only=True)
     started = datetime.fromisoformat(_meta(conn, "initial_history_started_at"))
     conn.close()
-    until = datetime.fromisoformat(r.json()["history_hold"]["until"])
-    assert abs(until - started - timedelta(
-        days=V.INITIAL_HISTORY_HOLD_CEILING_DAYS)) < timedelta(seconds=1)
-    r = client.post("/v1/ingest", headers=H,
-                    json=_payload(batch="b2", history_waiting=[]))
-    hold = r.json()["history_hold"]
-    assert hold["state"] == "held" and hold["waiting_types"] == 0
-    until = datetime.fromisoformat(hold["until"])
-    assert abs(until - started - timedelta(
-        days=V.INITIAL_HISTORY_HOLD_DAYS)) < timedelta(seconds=1)
+    for hold in (r.json()["history_hold"],
+                 client.post("/v1/ingest", headers=H, json=_payload(
+                     batch="b2", history_waiting=[])).json()["history_hold"]):
+        assert hold["state"] == "held"
+        until = datetime.fromisoformat(hold["until"])
+        assert abs(until - started - timedelta(
+            days=V.INITIAL_HISTORY_HOLD_DAYS)) < timedelta(seconds=1)
 
 
 def test_ceiling_passed_compacts_by_the_old_rule_and_logs_once(
@@ -242,8 +241,8 @@ def test_a_signal_cannot_revive_a_lapsed_hold(client, vault_path):
     r = client.post("/v1/ingest", headers=H,
                     json=_payload(batch="b2", history_waiting=[HRV]))
     hold = r.json()["history_hold"]
-    assert hold == {"state": "lapsed", "recorded": False, "waiting_types": 1,
-                    "ignored_types": 0, "until": None}
+    assert hold == {"state": "lapsed", "recorded": False, "report": "waiting",
+                    "waiting_types": 1, "ignored_types": 0, "until": None}
     conn = db.connect(vault_path, read_only=True)
     assert _meta(conn, "history_waiting_reported_at") is None
     conn.close()
@@ -315,6 +314,7 @@ def test_types_compaction_never_freezes_do_not_extend_the_hold(
     r = _fresh(client, vault_path, history_waiting=types)
     hold = r.json()["history_hold"]
     assert hold["waiting_types"] == 0 and hold["ignored_types"] == 0
+    assert hold["report"] == "nothing_freezable"
     _age_hold(vault_path, 15)
     assert V.run_compaction(vault_path)["status"] == "compacted_clean"
 
@@ -353,7 +353,7 @@ def test_a_malformed_signal_is_ignored_whole_and_the_batch_still_lands(
     body = r.json()
     assert body["records_added"] == 2
     assert body["history_hold"]["recorded"] is False
-    assert body["history_hold"]["reason"] == "malformed"
+    assert body["history_hold"]["report"] == "malformed"
     conn = db.connect(vault_path, read_only=True)
     assert _meta(conn, "history_waiting_reported_at") is None
     conn.close()
@@ -431,3 +431,201 @@ def test_health_lists_the_capability_tokens(vault, monkeypatch):
     assert caps == ["history_backfill_slack_day", "history_waiting_hold"]
     assert all(isinstance(t, str) and t.isascii() and len(t) <= 40
                for t in caps)
+
+
+# --------------------------------------------------------------------------- #
+# A report extends the hold only while it is fresh
+# --------------------------------------------------------------------------- #
+def _ago_iso(**delta):
+    return (datetime.now(timezone.utc) - timedelta(**delta)).isoformat(
+        timespec="seconds")
+
+
+def test_one_report_then_silence_falls_back_to_the_14_day_rule(
+        client, vault_path):
+    """The review's case: a report on day 0 and nothing after. Mutation:
+    ignore the report's age in `initial_history_hold` -> compaction is still
+    skipped at day 20 and this test is red."""
+    _fresh(client, vault_path, history_waiting=[HRV])
+    _age_hold(vault_path, 20)
+    _set_meta(vault_path, "history_waiting_reported_at", _ago_iso(days=20))
+    report = V.run_compaction(vault_path)
+    assert report["history_hold"] == "stale"
+    assert report["status"] == "compacted_clean" and report["deleted_total"] == 1
+    conn = db.connect(vault_path, read_only=True)
+    logs = [r[0] for r in conn.execute(
+        "SELECT detail FROM ingest_log WHERE kind = 'history_hold'")]
+    assert _meta(conn, "history_waiting_reported_at") is None
+    conn.close()
+    assert len(logs) == 1 and logs[0].startswith("stale started_at=")
+    assert logs[0].endswith(f"fresh_days={V.HISTORY_WAITING_FRESH_DAYS}")
+    assert "history_hold" not in V.run_compaction(vault_path)
+
+
+@pytest.mark.parametrize("silent, compacts", [
+    (timedelta(days=V.HISTORY_WAITING_FRESH_DAYS) - timedelta(minutes=5), False),
+    (timedelta(days=V.HISTORY_WAITING_FRESH_DAYS) + timedelta(minutes=5), True),
+])
+def test_the_freshness_window_edges(client, vault_path, silent, compacts):
+    _fresh(client, vault_path, history_waiting=[HRV])
+    _age_hold(vault_path, 20)
+    _set_meta(vault_path, "history_waiting_reported_at",
+              (datetime.now(timezone.utc) - silent).isoformat(timespec="seconds"))
+    report = V.run_compaction(vault_path)
+    if compacts:
+        assert report["status"] == "compacted_clean"
+        assert report["history_hold"] == "stale"
+    else:
+        assert report["status"] == "skipped"
+        assert report["history_hold"] == "extended"
+
+
+def test_a_fresh_report_after_a_stale_one_cannot_revive_a_lapsed_hold(
+        client, vault_path):
+    """Past day 14 with a stale report the hold has lapsed; a new report is
+    not recorded. Mutation: accept reports on a stale hold -> red."""
+    _fresh(client, vault_path, history_waiting=[HRV])
+    _age_hold(vault_path, 20)
+    old = _ago_iso(days=6)
+    _set_meta(vault_path, "history_waiting_reported_at", old)
+    r = client.post("/v1/ingest", headers=H,
+                    json=_payload(batch="b2", history_waiting=[HRV]))
+    hold = r.json()["history_hold"]
+    assert hold["state"] == "stale" and hold["recorded"] is False
+    assert hold["until"] is None
+    conn = db.connect(vault_path, read_only=True)
+    assert _meta(conn, "history_waiting_reported_at") == old
+    conn.close()
+    assert V.run_compaction(vault_path)["status"] == "compacted_clean"
+
+
+def test_a_fresh_report_inside_day_14_after_a_gap_extends_again(
+        client, vault_path):
+    """A report gone stale while the 14-day hold still runs: a new report
+    refreshes it, and the hold extends past day 14 again."""
+    _fresh(client, vault_path, history_waiting=[HRV])
+    _age_hold(vault_path, 12)
+    _set_meta(vault_path, "history_waiting_reported_at", _ago_iso(days=8))
+    r = client.post("/v1/ingest", headers=H,
+                    json=_payload(batch="b2", history_waiting=[HRV]))
+    assert r.json()["history_hold"]["recorded"] is True
+    conn = db.connect(vault_path, read_only=True)
+    later = datetime.now(timezone.utc) + timedelta(days=3)   # hold day 15
+    assert V.initial_history_hold(conn, later) == "extended"
+    assert V.initial_history_hold(conn, later + timedelta(days=2)) == "stale"
+    conn.close()
+
+
+def test_a_malformed_report_does_not_refresh_the_last_good_one(
+        client, vault_path):
+    _fresh(client, vault_path, history_waiting=[HRV])
+    _age_hold(vault_path, 16)
+    good = _ago_iso(days=3)
+    _set_meta(vault_path, "history_waiting_reported_at", good)
+    r = client.post("/v1/ingest", headers=H,
+                    json=_payload(batch="b2", history_waiting=[HRV] * 65))
+    assert r.json()["history_hold"]["report"] == "malformed"
+    conn = db.connect(vault_path, read_only=True)
+    assert _meta(conn, "history_waiting_reported_at") == good
+    conn.close()
+
+
+def test_until_is_the_earlier_of_the_ceiling_and_the_staleness_deadline(
+        client, vault_path):
+    """Mutation: drop the staleness term from `until` -> it names the
+    ceiling, 9 days later, and this test is red."""
+    _fresh(client, vault_path, history_waiting=[HRV])
+    _age_hold(vault_path, 20)
+    r = client.post("/v1/ingest", headers=H,
+                    json=_payload(batch="b2", history_waiting=[HRV]))
+    hold = r.json()["history_hold"]
+    assert hold["state"] == "extended"
+    until = datetime.fromisoformat(hold["until"])
+    expected = datetime.now(timezone.utc) + timedelta(
+        days=V.HISTORY_WAITING_FRESH_DAYS)
+    assert abs(until - expected) < timedelta(seconds=5)
+    _age_hold(vault_path, 28)
+    hold = client.post("/v1/ingest", headers=H, json=_payload(
+        batch="b3", history_waiting=[HRV])).json()["history_hold"]
+    until = datetime.fromisoformat(hold["until"])
+    expected = datetime.now(timezone.utc) + timedelta(days=2)   # the ceiling
+    assert abs(until - expected) < timedelta(seconds=5)
+
+
+# --------------------------------------------------------------------------- #
+# A hold start dated in the future is read as the server's now
+# --------------------------------------------------------------------------- #
+def test_a_future_start_bounds_until_to_14_days_from_now(client, vault_path):
+    """Mutation: drop the clamp in `_hold_times` and both rewrites -> until
+    is 24 days out and this test is red."""
+    _fresh(client, vault_path)
+    _age_hold(vault_path, -10)
+    r = client.post("/v1/ingest", headers=H,
+                    json=_payload(batch="b2", history_waiting=[]))
+    until = datetime.fromisoformat(r.json()["history_hold"]["until"])
+    expected = datetime.now(timezone.utc) + timedelta(
+        days=V.INITIAL_HISTORY_HOLD_DAYS)
+    assert abs(until - expected) < timedelta(seconds=5)
+
+
+def test_a_future_start_bounds_the_ceiling_to_30_days_from_now(
+        client, vault_path):
+    _fresh(client, vault_path)
+    _age_hold(vault_path, -10)
+    client.post("/v1/ingest", headers=H,
+                json=_payload(batch="b2", history_waiting=[HRV]))
+    conn = db.connect(vault_path, read_only=True)
+    started = datetime.fromisoformat(_meta(conn, "initial_history_started_at"))
+    assert abs(started - datetime.now(timezone.utc)) < timedelta(seconds=5)
+    # Reports keep arriving fresh: the hold ends at the ceiling, 30 days
+    # from now, not 40.
+    for day in (29, 31):
+        at = datetime.now(timezone.utc) + timedelta(days=day)
+        conn_state = V.initial_history_hold
+        # A report stamped just before `at`.
+        conn.close()
+        _set_meta(vault_path, "history_waiting_reported_at",
+                  (at - timedelta(hours=1)).isoformat(timespec="seconds"))
+        conn = db.connect(vault_path, read_only=True)
+        expected = "extended" if day == 29 else "ceiling_passed"
+        assert conn_state(conn, at) == expected, day
+    conn.close()
+
+
+def test_compaction_brings_a_future_start_back_to_now(tmp_path, client,
+                                                      vault_path):
+    _fresh(client, vault_path)
+    _age_hold(vault_path, -10)
+    assert V.run_compaction(vault_path)["status"] == "skipped"
+    conn = db.connect(vault_path, read_only=True)
+    started = datetime.fromisoformat(_meta(conn, "initial_history_started_at"))
+    conn.close()
+    assert abs(started - datetime.now(timezone.utc)) < timedelta(seconds=5)
+
+
+def test_a_past_start_is_never_rewritten(client, vault_path):
+    _fresh(client, vault_path)
+    _age_hold(vault_path, 3)
+    conn = db.connect(vault_path, read_only=True)
+    before = _meta(conn, "initial_history_started_at")
+    conn.close()
+    client.post("/v1/ingest", headers=H, json=_payload(
+        [_sample("hrv-x", HRV, _day(1), 40.0, "ms")], batch="b2"))
+    V.run_compaction(vault_path)
+    conn = db.connect(vault_path, read_only=True)
+    assert _meta(conn, "initial_history_started_at") == before
+    conn.close()
+
+
+def test_a_read_only_reader_also_reads_a_future_start_as_now(client, vault_path):
+    """Nothing has rewritten the start yet (a dry run, a status read): the
+    reader still bounds it. Mutation: drop the clamp in `_hold_times` -> the
+    hold reads 24 days out and is still held at day 20."""
+    _fresh(client, vault_path)
+    _age_hold(vault_path, -10)
+    conn = db.connect(vault_path, read_only=True)
+    now = datetime.now(timezone.utc)
+    until = datetime.fromisoformat(V.initial_history_hold_until(conn, now))
+    assert abs(until - now - timedelta(days=14)) < timedelta(seconds=5)
+    conn.close()
+    assert V.run_compaction(vault_path, dry_run=True)["status"] == "skipped"

@@ -512,12 +512,18 @@ def initial_history_pending(conn: sqlite3.Connection, now: datetime) -> bool:
 # A client that still owes history types after the 14-day hold (a type it
 # backs off from, retried about once a day, or a slow load) would otherwise see
 # compaction freeze those days, and every non-allowlisted point it sends later
-# for them is refused. While the client reports such types on its ingest
-# batches, the hold continues -- but never past this many days from the hold's
-# start, so a client that reports "waiting" forever cannot switch compaction
-# off. Equal to the raw window: the vault never keeps a first load's transient
-# raw rows longer than it keeps any day's.
+# for them is refused. While the client's latest report names such types, the
+# hold continues -- but never past this many days from the hold's start, so a
+# client that reports "waiting" forever cannot switch compaction off. Equal to
+# the raw window: the vault never keeps a first load's transient raw rows
+# longer than it keeps any day's.
 INITIAL_HISTORY_HOLD_CEILING_DAYS = 30
+# A report extends the hold only while it is this fresh. A client sends the
+# report on every ingest batch and syncs at least daily while in use; four
+# days covers a phone left off over a long weekend (Friday evening to Tuesday
+# morning) with a day to spare. A client that reports once and then goes
+# silent (revoked, uninstalled) falls back to the 14-day rule four days later.
+HISTORY_WAITING_FRESH_DAYS = 4
 HISTORY_HOLD_ACTIVE = frozenset({"held", "extended"})
 
 
@@ -526,29 +532,72 @@ def _parse_utc(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def _hold_times(conn: sqlite3.Connection, now: datetime
+                ) -> tuple[datetime, datetime, datetime | None] | None:
+    """(now, the hold's start, the latest report) or None with no hold.
+
+    A start dated after ``now`` (a skewed clock when it was written) is read
+    as ``now``, so neither the 14-day rule nor the ceiling can reach further
+    than their own length ahead of the server's clock. A start in the past is
+    used as it is.
+    """
+    started = _vault_meta_value(conn, "initial_history_started_at")
+    if started is None:
+        return None
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    reported = _vault_meta_value(conn, "history_waiting_reported_at")
+    return (now, min(_parse_utc(started), now),
+            _parse_utc(reported) if reported is not None else None)
+
+
+def clamp_future_hold_start(conn: sqlite3.Connection, now: datetime) -> bool:
+    """Rewrite a hold start dated after ``now`` to ``now``; True if written.
+
+    A start in the future can only come from a skewed server clock when it was
+    written. Read as-is it would let the 14-day hold and the ceiling end later
+    than their length after the clock is corrected, so the first writer that
+    sees it brings it back to the server's now. A start in the past is never
+    touched. Caller owns the transaction.
+    """
+    started = _vault_meta_value(conn, "initial_history_started_at")
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if started is None or _parse_utc(started) <= now:
+        return False
+    conn.execute(
+        "UPDATE vault_meta SET value = ? WHERE key = 'initial_history_started_at'",
+        (now.astimezone(timezone.utc).isoformat(),))
+    return True
+
+
 def initial_history_hold(conn: sqlite3.Connection, now: datetime) -> str:
     """The state of this vault's first-history compaction hold at ``now``.
 
     ``none``: no hold was ever started (a vault that held history before the
     hold existed). ``complete``: the client said its history load is done.
     ``held``: inside the first ``INITIAL_HISTORY_HOLD_DAYS``. ``extended``:
-    past them, with a client still reporting history types waiting, and inside
+    past them, with the latest report naming types waiting, that report under
+    ``HISTORY_WAITING_FRESH_DAYS`` old, and inside
     ``INITIAL_HISTORY_HOLD_CEILING_DAYS``. ``lapsed``: past the hold with
-    nothing reported waiting. ``ceiling_passed``: still reported waiting at
-    the ceiling. Only ``held`` and ``extended`` stop compaction.
+    nothing reported waiting. ``stale``: past the hold, the latest report too
+    old. ``ceiling_passed``: a fresh report at the ceiling. Only ``held`` and
+    ``extended`` stop compaction; a hold that is no longer active never
+    becomes active again.
     """
-    started = _vault_meta_value(conn, "initial_history_started_at")
-    if started is None:
+    times = _hold_times(conn, now)
+    if times is None:
         return "none"
     if _vault_meta_value(conn, "initial_history_complete") is not None:
         return "complete"
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    age = now - _parse_utc(started)
+    now, started, reported = times
+    age = now - started
     if age < timedelta(days=INITIAL_HISTORY_HOLD_DAYS):
         return "held"
-    if _vault_meta_value(conn, "history_waiting_reported_at") is None:
+    if reported is None:
         return "lapsed"
+    if now - reported >= timedelta(days=HISTORY_WAITING_FRESH_DAYS):
+        return "stale"
     if age < timedelta(days=INITIAL_HISTORY_HOLD_CEILING_DAYS):
         return "extended"
     return "ceiling_passed"
@@ -556,14 +605,21 @@ def initial_history_hold(conn: sqlite3.Connection, now: datetime) -> str:
 
 def initial_history_hold_until(conn: sqlite3.Connection,
                                now: datetime) -> str | None:
-    """When the hold ends if nothing changes; None when it is not active."""
+    """When the hold ends if nothing changes; None when it is not active.
+
+    Day 14 of the hold, or, while the latest report names types waiting, the
+    later of day 14 and the earlier of the ceiling and the report's staleness
+    deadline.
+    """
     if initial_history_hold(conn, now) not in HISTORY_HOLD_ACTIVE:
         return None
-    started = _parse_utc(_vault_meta_value(conn, "initial_history_started_at"))
-    waiting = _vault_meta_value(conn, "history_waiting_reported_at") is not None
-    days = (INITIAL_HISTORY_HOLD_CEILING_DAYS if waiting
-            else INITIAL_HISTORY_HOLD_DAYS)
-    return (started + timedelta(days=days)).isoformat(timespec="seconds")
+    _now, started, reported = _hold_times(conn, now)
+    until = started + timedelta(days=INITIAL_HISTORY_HOLD_DAYS)
+    if reported is not None:
+        until = max(until, min(
+            started + timedelta(days=INITIAL_HISTORY_HOLD_CEILING_DAYS),
+            reported + timedelta(days=HISTORY_WAITING_FRESH_DAYS)))
+    return until.isoformat(timespec="seconds")
 
 
 def record_history_waiting(conn: sqlite3.Connection, now: datetime,
@@ -571,12 +627,13 @@ def record_history_waiting(conn: sqlite3.Connection, now: datetime,
     """Record a client's report that history types are (or are not) waiting.
 
     Only an ACTIVE hold takes the report: a vault with no hold, a completed
-    load, a lapsed hold or one past its ceiling is left exactly as it was, so a
-    report can never start or revive a hold, or lengthen one past the ceiling.
-    ``waiting`` True keeps the hold going past ``INITIAL_HISTORY_HOLD_DAYS``
-    (up to the ceiling); False withdraws that, and the plain 14-day rule
-    applies again. The time recorded is the server's, never the client's.
-    Returns the hold state after the report. Caller owns the transaction.
+    load, a lapsed or stale hold or one past its ceiling is left exactly as it
+    was, so a report can never start or revive a hold, or lengthen one past
+    the ceiling. ``waiting`` True stamps the report with the server's time,
+    which keeps the hold going past ``INITIAL_HISTORY_HOLD_DAYS`` for as long
+    as reports keep arriving fresh (up to the ceiling); False withdraws it,
+    and the plain 14-day rule applies again. Returns the hold state after the
+    report. Caller owns the transaction.
     """
     state = initial_history_hold(conn, now)
     if state not in HISTORY_HOLD_ACTIVE:
@@ -988,7 +1045,10 @@ def run_compaction(
     try:
         # #701: a fresh vault's first history load is still arriving. Skip
         # before any write, so the watermark cannot move past days not yet sent.
-        hold = initial_history_hold(conn, datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        if not dry_run and clamp_future_hold_start(conn, now):
+            conn.commit()
+        hold = initial_history_hold(conn, now)
         if hold in HISTORY_HOLD_ACTIVE:
             skipped = {"status": "skipped", "reason": "initial_history_pending",
                        "initial_history_started_at": _vault_meta_value(
@@ -1005,19 +1065,22 @@ def run_compaction(
             conn.commit()
         if not is_vault(conn):
             raise ValueError("compaction requires a declared vault")
-        ceiling_passed = hold == "ceiling_passed"
-        if ceiling_passed and not dry_run:
-            # The client still reported history waiting when the ceiling came:
-            # compaction proceeds by the ordinary rule. Logged once (the report
-            # is withdrawn, so the hold reads as lapsed from here on), with
-            # nothing but the hold's start and the ceiling in it.
+        hold_ended = hold if hold in ("ceiling_passed", "stale") else None
+        if hold_ended and not dry_run:
+            # A report still stood when the ceiling came, or the latest one
+            # went stale: compaction proceeds by the ordinary rule. Logged
+            # once (the report is withdrawn, so the hold reads as lapsed from
+            # here on), with the hold's start and the rule's length only.
+            limit = (f"ceiling_days={INITIAL_HISTORY_HOLD_CEILING_DAYS}"
+                     if hold_ended == "ceiling_passed"
+                     else f"fresh_days={HISTORY_WAITING_FRESH_DAYS}")
             conn.execute("DELETE FROM vault_meta "
                          "WHERE key = 'history_waiting_reported_at'")
             db.log_ingest(
                 conn, "vault", "history_hold", 0, 0,
-                "ceiling_passed started_at="
+                f"{hold_ended} started_at="
                 f"{_vault_meta_value(conn, 'initial_history_started_at')} "
-                f"ceiling_days={INITIAL_HISTORY_HOLD_CEILING_DAYS}")
+                f"{limit}")
             conn.commit()
         synced = last_sync_date(conn, today=today)
         if through is None:
@@ -1043,8 +1106,8 @@ def run_compaction(
             "through": through, "previous": before["compacted_through"],
             "dry_run": dry_run,
         }
-        if ceiling_passed:
-            report["history_hold"] = "ceiling_passed"
+        if hold_ended:
+            report["history_hold"] = hold_ended
         if dry_run:
             placeholders = ",".join("?" * len(VAULT_RAW_SERIES))
             report["would_delete"] = conn.execute(

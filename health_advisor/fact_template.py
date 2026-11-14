@@ -2762,6 +2762,9 @@ _LINE_FIELDS = ("date", "when", "exercise", "display")
 
 _draft_policy = None
 _plan_lines_source = None
+_draft_vocabulary = None
+_VOCABULARY_KINDS = ("reps", "hold", "either")
+_VOCABULARY_MAX = 400
 
 
 def register_draft_policy(policy) -> None:
@@ -2789,6 +2792,38 @@ def register_plan_lines_source(source) -> None:
     """
     global _plan_lines_source
     _plan_lines_source = source
+
+
+def register_draft_vocabulary(vocabulary) -> None:
+    """Install the host's movement names for the draft guidance (``None``
+    removes it). ``vocabulary()`` returns ``{"reps": [...], "hold": [...],
+    "either": [...]}``: the names its draft policy recognises, by how each is
+    dosed. Only the prompt reads it; the policy still decides."""
+    global _draft_vocabulary
+    _draft_vocabulary = vocabulary
+
+
+def _vocabulary_text() -> str:
+    if _draft_vocabulary is None:
+        return ""
+    try:
+        found = _draft_vocabulary()
+    except Exception:
+        return ""
+    if not isinstance(found, dict):
+        return ""
+    parts = []
+    labels = {"reps": "counted in reps", "hold": "held, in seconds",
+              "either": "reps or held"}
+    for kind in _VOCABULARY_KINDS:
+        names = [name for name in found.get(kind) or ()
+                 if isinstance(name, str) and _DRAFT_NAME_RE.fullmatch(name)]
+        if names:
+            parts.append(f"{labels[kind]}: " + ", ".join(names[:_VOCABULARY_MAX]))
+    if not parts:
+        return ""
+    return (" NAME must be one of these movements, by how it is dosed ("
+            + "; ".join(parts) + ").")
 
 
 def plan_line_dates(facts: dict[str, dict] | None, as_of: str) -> tuple[str, ...]:
@@ -2988,7 +3023,8 @@ def plan_lines_guidance(facts: dict[str, dict], plan_lines: tuple) -> str:
                     if _PLAN_LINE_FAMILY_RE.match(key)
                     and not key.endswith("/withheld")
                     and "/detail" not in key), "pub:plan/<date>/line/<n>")
-    return _PLAN_LINES_GUIDANCE_TEMPLATE % (example, PLAN_DOSE_STATUS_KEY)
+    return (_PLAN_LINES_GUIDANCE_TEMPLATE % (example, PLAN_DOSE_STATUS_KEY)
+            + _vocabulary_text())
 
 
 _PLAN_LINES_GUIDANCE_TEMPLATE = (
@@ -3122,6 +3158,7 @@ def scan_template(template: str, facts: dict[str, dict], *,
         "reason": reason,
         "drafts": [{"slot": d["slot"], "text": d["text"]}
                    for d in drafts if d["text"] is not None],
+        "draft_errors": draft_errors,
     }
 
 

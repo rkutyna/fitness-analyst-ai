@@ -563,3 +563,19 @@ def test_the_engine_declares_the_capability_and_its_api_exists():
                  "PLAN_LINE_FIGURE_REASON", "DRAFT_SUGGESTION_MARK",
                  "PLAN_DOSE_STATUS_SENTENCE"):
         assert hasattr(ft, name), name
+
+
+def test_the_host_vocabulary_is_listed_in_the_guidance_only():
+    ft.register_draft_vocabulary(lambda: {"reps": ["glute bridge", "bad 2"],
+                                          "hold": ["wall sit"]})
+    try:
+        text = ft.plan_lines_guidance(FACTS, LINES)
+        assert ("NAME must be one of these movements, by how it is dosed "
+                "(counted in reps: glute bridge; held, in seconds: wall sit).")\
+            in text
+        assert ft.plan_lines_guidance(FACTS, ()) == ""
+        for broken in (lambda: 1 / 0, lambda: "x", lambda: {"reps": [3]}):
+            ft.register_draft_vocabulary(broken)
+            assert "NAME must be one of" not in ft.plan_lines_guidance(FACTS, LINES)
+    finally:
+        ft.register_draft_vocabulary(None)

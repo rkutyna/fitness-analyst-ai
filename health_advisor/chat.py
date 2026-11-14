@@ -1705,8 +1705,9 @@ def _fact_template_refusal_detail(template: str, scan: dict,
                 "for work the plan does not contain, use a draft slot; "
                 "otherwise remove the figure. Do not restate it in words.")
     if reason.startswith(fact_template.DRAFT_REASON_PREFIX):
-        return (reason + ". Correct that draft slot or remove it, and do not "
-                "restate what it said in words.")
+        errors = list(dict.fromkeys(scan.get("draft_errors") or [reason]))
+        return ("; ".join(errors) + ". Correct each of these draft slots or "
+                "remove it, and do not restate what it said in words.")
 
     unresolved = [str(key) for key in scan.get("unresolved") or []]
     if unresolved:

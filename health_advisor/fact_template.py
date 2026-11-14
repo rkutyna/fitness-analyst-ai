@@ -2677,7 +2677,9 @@ def strength_or_plan_context(question: str | None,
 
 def unbacked_quantities(text: str, facts: dict[str, dict] | None = None, *,
                         question: str | None = None,
-                        plan_lines: tuple = ()) -> list[str]:
+                        plan_lines: tuple = (),
+                        plan_fetched: bool = True,
+                        question_backs: bool = True) -> list[str]:
     """Return the model-authored numbers in ``text`` that the rule refuses.
 
     ``text`` is model-written prose with every fact placeholder already
@@ -2685,14 +2687,23 @@ def unbacked_quantities(text: str, facts: dict[str, dict] | None = None, *,
     ``plan_lines``: the structured plan lines in force for this answer (see
     below); while any are, neither the prescription exemption nor the
     question's own numbers back anything.
+    ``plan_fetched``: the gathered facts themselves hold a structured line
+    (the answer is about the plan). Then every dose type is checked and the
+    question's numbers back nothing at all. Otherwise (lines in force only
+    through the answer's day or the next) only sets-and-reps and loads are
+    doses, the base rule judges the rest, and the question's numbers keep
+    backing everything that is not a dose.
     """
     remaining = text or ""
     dose_found: list[str] = []
     if plan_lines:
         # A dose the model typed is backed by nothing, the question's own
         # numbers included; every other figure is judged as before.
-        doses = [match.group(0) for match in _DOSE_RE.finditer(remaining)]
-        remaining = _DOSE_RE.sub(" ", remaining)
+        dose_re = _DOSE_RE if plan_fetched else _NARROW_DOSE_RE
+        doses = [match.group(0) for match in dose_re.finditer(remaining)]
+        remaining = dose_re.sub(" ", remaining)
+        if not plan_fetched and strength_or_plan_context(question, facts):
+            remaining = _PRESCRIPTION_RE.sub(" ", remaining)
         for dose in doses:
             dose_found.extend(match.group(0)
                               for match in _DIGIT_QUANTITY_RE.finditer(dose))
@@ -2706,7 +2717,8 @@ def unbacked_quantities(text: str, facts: dict[str, dict] | None = None, *,
     remaining = _strip_scale_phrases(remaining, facts)
     found = dose_found + [match.group(0)
                           for match in _DIGIT_QUANTITY_RE.finditer(remaining)]
-    words, values = _question_quantities(question)
+    words, values = (_question_quantities(question) if question_backs
+                     else (set(), set()))
     for span in number_words(remaining, facts):
         first = span.split()[0].lower()
         if first in _ORDINALS:
@@ -2778,6 +2790,19 @@ _SETS_REPS_RE = re.compile(
     r"meters?|metres?|k)\b)", re.IGNORECASE)
 _DOSE_RE = re.compile("|".join((_SETS_REPS_RE.pattern, _LOAD_RE.pattern,
                                 _MORE_RE.pattern)), re.IGNORECASE)
+# The doses checked when the plan was NOT fetched: sets and reps only (an
+# N x M form, or an explicit sets or reps unit) and loads. A bare seconds or
+# rounds figure ("ten seconds faster", "three rounds of the review") follows
+# the base rule there.
+_NARROW_DOSE_RE = re.compile(
+    "|".join((
+        r"(?<![\w.])" + _QUANTITY_SPAN
+        + r"\s*(?:sets?|reps?|repetitions?)\b"
+        r"(?:\s+of\s+" + _QUANTITY_SPAN + r"(?:\s*(?:reps?|repetitions?))?)?",
+        r"(?<![\w.])" + _QUANTITY_SPAN + r"\s*(?:x|\u00d7)\s*" + _QUANTITY_SPAN
+        + r"(?![\w])(?!\s*(?:mins?|minutes?|hours?|hrs?|km|kms|mi|miles?|m|"
+        r"meters?|metres?|k|s|secs?|seconds?)\b)",
+        _LOAD_RE.pattern, _MORE_RE.pattern)), re.IGNORECASE)
 DRAFT_MAX = 3
 _DRAFT_PREFIX = "draft:"
 PLAN_LINE_FIGURE_REASON = ("prescription figure typed in an answer with "
@@ -2898,11 +2923,21 @@ def published_structured_lines(facts: dict[str, dict] | None) -> tuple:
             found = _structured_line_reader(value)
         except Exception:
             return (None,)
-        for exercise, display in found or ():
+        for item in found or ():
+            exercise, display = item[0], item[1]
             lines.append({"date": match.group(1),
                           "when": days.get(match.group(1)) or match.group(1),
-                          "exercise": str(exercise), "display": str(display)})
+                          "exercise": str(exercise), "display": str(display),
+                          "dosed": bool(item[2]) if len(item) > 2 else True})
     return tuple(lines)
+
+
+def dosed(lines: tuple) -> tuple:
+    """The lines that carry a dose (an unreadable source counts as one):
+    only these put the figure refusal in force. A line that only NAMES a
+    movement still counts for the draft check."""
+    return tuple(line for line in lines
+                 if line is None or line.get("dosed", True))
 
 
 def _fetched_days(facts: dict[str, dict] | None) -> set[str]:
@@ -2962,7 +2997,8 @@ def structured_plan_lines(ctx, facts: dict[str, dict] | None,
                        or any(ord(char) < 32 for char in line[field])
                        for field in _LINE_FIELDS)):
             return (None,)
-        lines.append({field: line[field] for field in _LINE_FIELDS})
+        lines.append({**{field: line[field] for field in _LINE_FIELDS},
+                      "dosed": bool(line.get("dosed", True))})
     return published + tuple(lines)
 
 
@@ -3090,7 +3126,7 @@ def _at_sentence_start(before: str) -> bool:
             or bool(re.search(r"[.!?:][\"')\]”’]*[ \t]+$", line)))
 
 
-def dose_typed(template: str) -> bool:
+def dose_typed(template: str, narrow: bool = False) -> bool:
     """Whether a template types a dose or carries a draft slot: the only
     answers structured plan lines can concern."""
     text = template if isinstance(template, str) else ""
@@ -3100,7 +3136,8 @@ def dose_typed(template: str) -> bool:
     advice = " ".join(token[len(_ADVICE_PREFIX):] for token in contents
                       if token.startswith(_ADVICE_PREFIX))
     prose = _PLACEHOLDER_RE.sub(" ", text)
-    return bool(_DOSE_RE.search(prose) or _DOSE_RE.search(advice))
+    dose_re = _NARROW_DOSE_RE if narrow else _DOSE_RE
+    return bool(dose_re.search(prose) or dose_re.search(advice))
 
 
 def _has_draft(template: str) -> bool:
@@ -3192,15 +3229,20 @@ def scan_template(template: str, facts: dict[str, dict], *,
     exactly as without lines.
     """
     text = template if isinstance(template, str) else ""
+    # Whether the answer is about the plan: the gathered facts hold a
+    # structured line (a callable's ``eager``), or lines were handed in.
+    fetched = (bool(getattr(plan_lines, "eager", False)) if callable(plan_lines)
+               else bool(plan_lines))
     if callable(plan_lines):
         # Lazy lines. No dose and no draft: the lines cannot matter, so they
         # are never read. A dose with no draft, when the model was not shown
-        # the lines (``eager`` unset): if the base rule refuses the answer
-        # anyway, its verdict stands as it is; only an answer the base rule
-        # would ADMIT is checked against the lines.
-        if not _has_draft(text) and not dose_typed(text):
+        # the lines (``eager`` unset): only sets-and-reps and loads count as
+        # doses, and if the base rule refuses the answer anyway its verdict
+        # stands as it is; only an answer the base rule would ADMIT is
+        # checked against the lines.
+        if not _has_draft(text) and not dose_typed(text, narrow=not fetched):
             plan_lines = ()
-        elif not _has_draft(text) and not getattr(plan_lines, "eager", False):
+        elif not _has_draft(text) and not fetched:
             base = scan_template(text, facts, question=question,
                                  unbacked_numbers=unbacked_numbers)
             if not base["ok"]:
@@ -3221,6 +3263,7 @@ def scan_template(template: str, facts: dict[str, dict], *,
     # else a ``{draft:...}`` token stays an unknown placeholder, as before.
     plan_lines = tuple(plan_lines or ())
     drafts = _read_drafts(text, plan_lines) if plan_lines else []
+    all_lines, plan_lines = plan_lines, dosed(plan_lines)
     draft_errors = [f"{DRAFT_REASON_PREFIX}: {draft['reason']}"
                     for draft in drafts if draft["text"] is None]
     if len(drafts) > DRAFT_MAX:
@@ -3251,7 +3294,8 @@ def scan_template(template: str, facts: dict[str, dict], *,
                 if unbacked_numbers:
                     unbacked_advice.extend(unbacked_quantities(
                         content, facts, question=question,
-                        plan_lines=plan_lines))
+                        plan_lines=plan_lines, plan_fetched=fetched,
+                        question_backs=not fetched))
             else:
                 advice_quantities.append(content)
                 violation = _advice_violation(content, facts)
@@ -3260,14 +3304,17 @@ def scan_template(template: str, facts: dict[str, dict], *,
                 elif unbacked_numbers:
                     unbacked_advice.extend(unbacked_quantities(
                         content, facts, question=question,
-                        plan_lines=plan_lines))
+                        plan_lines=plan_lines, plan_fetched=fetched,
+                        question_backs=not fetched))
         else:
             keys.append(token)
     unresolved = [key for key in keys if key not in (facts or {})]
     malformed = "{" in stripped or "}" in stripped
     digits = bool(re.search(r"\d", stripped))
     unbacked_prose = (unbacked_quantities(prose, facts, question=question,
-                                          plan_lines=plan_lines)
+                                          plan_lines=plan_lines,
+                                          plan_fetched=fetched,
+                                          question_backs=not fetched)
                       if unbacked_numbers else [])
     unbacked = unbacked_advice + unbacked_prose
     # A typed prescription with structured lines in force is refused under its
@@ -3302,7 +3349,7 @@ def scan_template(template: str, facts: dict[str, dict], *,
         "drafts": [{"slot": d["slot"], "text": d["text"]}
                    for d in drafts if d["text"] is not None],
         "draft_errors": draft_errors,
-        "plan_lines_in_force": len(plan_lines),
+        "plan_lines_in_force": len(all_lines),
     }
 
 

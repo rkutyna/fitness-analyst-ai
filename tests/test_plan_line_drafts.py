@@ -698,3 +698,80 @@ def test_a_dose_the_base_rule_refuses_keeps_its_verdict_and_reads_nothing(
     assert result["verification"]["reason"] == ft.NUMBER_WORD_REASON
     assert SOURCE_CALLS == []
     assert "PLAN LINES" not in prompts[2]
+
+
+# --- review round 3 ----------------------------------------------------------------
+
+def _lazy(fetched):
+    calls = []
+
+    def lines():
+        calls.append(1)
+        return LINES
+    lines.eager = fetched
+    lines.calls = calls
+    return lines
+
+
+@pytest.mark.parametrize("question,template", [
+    ("My plan says 3 × 10 goblet squats; can I do 12?",
+     f"Yes, do twelve on each set of {SQUAT_LINE}."),
+    ("Can I do 15 on the last set?",
+     f"Yes, take the last set of {SQUAT_LINE} to fifteen."),
+    ("Should I do 4 sets of squats?", "Yes, do four."),
+    ("Can I do 12?", "Do a set of twelve goblet squats."),
+    ("Can I do 3 by 10?", "Yes, three by ten."),
+    ("Can I do a dozen?", "Yes, a dozen goblet squats per set."),
+    ("Can I do 10 lunges?", "Yes, ten each side."),
+    ("How did I sleep over the last two weeks?",
+     f"Over the last two weeks I can only see your plan day, {TUE_DAY}."),
+])
+def test_with_the_plan_fetched_the_question_backs_no_number(question, template):
+    """Rule 1: the gathered facts hold a structured line, so every number
+    must come from a fact, a line or a draft; not from the question."""
+    assert not scan(template, plan_lines=_lazy(True), question=question)["ok"]
+    # Not fetched (lines in force only through today or tomorrow): as before.
+    assert scan(template, plan_lines=_lazy(False), question=question) == \
+        scan(template, plan_lines=(), question=question)
+
+
+def test_a_date_by_ordinal_still_reads_with_the_plan_fetched():
+    assert scan(f"On the fifteenth you have {SQUAT_LINE}.", plan_lines=_lazy(True),
+                question="What's on for the 15th?")["ok"]
+
+
+@pytest.mark.parametrize("question,template", [
+    ("How did my pace change?", "Your pace was about ten seconds faster."),
+    ("How long should I rest between sets?",
+     "Rest about thirty seconds between sets."),
+    ("What should I do today?", "This came out over three rounds of the review."),
+    ("What should I do today?", "You built a five second lead on last week."),
+    ("What should I do today?", "Hold a plank for forty-five seconds after."),
+])
+def test_unfetched_lines_leave_seconds_and_rounds_to_the_base_rule(
+        question, template):
+    """Rule 2: lines in force only through today or tomorrow check only
+    sets-and-reps and loads; a bare seconds or rounds figure is the base
+    rule's (the plank hold is the stated residual)."""
+    lazy = _lazy(False)
+    assert scan(template, plan_lines=lazy, question=question) == scan(
+        template, plan_lines=(), question=question)
+    assert lazy.calls == []
+    # With the plan fetched, every dose type is checked.
+    if "seconds" in template and "plank" in template:
+        assert not scan(template, plan_lines=_lazy(True), question=question)["ok"]
+
+
+def test_a_named_but_undosed_line_binds_drafts_not_figures():
+    named = ({"date": TUE, "when": "Tuesday, April 7", "exercise": "sit-up",
+              "display": "Sit-ups, some", "dosed": False},)
+    assert ft.dosed(named) == ()
+    seen = []
+    ft.register_draft_policy(lambda e, s, r, h, lines: seen.append(lines) or
+                             (None, "same work as a planned line"))
+    assert not scan("Add {draft:exercise=sit-up|sets=3|reps=15} after.",
+                    plan_lines=named)["ok"]
+    assert seen[0] == named
+    # No dosed line: the figure rule stays the base one.
+    assert scan("Try three sets of ten single-leg calf raises.",
+                plan_lines=named)["ok"]

@@ -1751,7 +1751,9 @@ def _plan_line_fallback(plan_lines: tuple, as_of: str,
     chosen = ([line for line in lines if line["date"] == day]
               or [line for line in lines
                   if line["date"] == min(item["date"] for item in lines)])
-    listed = "; ".join(dict.fromkeys(line["display"] for line in chosen))
+    chosen = [line for line in chosen if line.get("dosed", True)] or chosen
+    listed = "; ".join(dict.fromkeys(line["display"].rstrip(" .;")
+                                     for line in chosen))
     return ((_DRAFT_FALLBACK_LEAD if draft else "")
             + f"Your plan for {chosen[0]['when']}: {listed}. "
             + fact_template.PLAN_DOSE_STATUS_SENTENCE)
@@ -3191,7 +3193,8 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     # an attempt that types a dose or carries a draft slot. Any other answer
     # is prompted and scanned exactly as before.
     as_of_day = as_of or date.today().isoformat()
-    published_lines = fact_template.published_structured_lines(facts)
+    published_lines = fact_template.dosed(
+        fact_template.published_structured_lines(facts))
     if published_lines:
         facts = {**facts, **fact_template.plan_dose_status_fact()}
     lines_memo: list[tuple] = []

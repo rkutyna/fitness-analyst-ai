@@ -3317,6 +3317,15 @@ def scan_template(template: str, facts: dict[str, dict], *,
                                           question_backs=not fetched)
                       if unbacked_numbers else [])
     unbacked = unbacked_advice + unbacked_prose
+    # Refused only because a fetched plan line took the question's numbers
+    # out of backing (the figures are all the person's own): the fallback
+    # must not say they could not be traced to the records.
+    words, values = _question_quantities(question)
+    question_echo = bool(
+        fetched and unbacked and not digits
+        and all(str(token).lower() in words
+                or (str(token).isdigit() and int(token) in values)
+                for token in unbacked))
     # A typed prescription with structured lines in force is refused under its
     # own name, so the repair turn is pointed at the line placeholders and the
     # draft slot rather than told only that a number was found.
@@ -3350,6 +3359,7 @@ def scan_template(template: str, facts: dict[str, dict], *,
                    for d in drafts if d["text"] is not None],
         "draft_errors": draft_errors,
         "plan_lines_in_force": len(all_lines),
+        **({"question_echo": True} if question_echo else {}),
     }
 
 
@@ -3564,6 +3574,22 @@ def unit_suffix_for(fact: dict, following: str) -> str:
 _CLOSERS = ")\"'\u201d\u2019]"
 
 
+_LEADING_ARTICLE_RE = re.compile(r"(a|an|the)\s", re.IGNORECASE)
+
+
+def fit_leading_article(before: str, display: str) -> tuple[str, str]:
+    """``(before, display)`` with the model's article dropped when the text
+    fact's display opens with the same one ("is a" + "a training day"), the
+    leading-edge twin of the doubled "the" a period label drops; the display
+    is re-capitalised if that article opened the sentence."""
+    opening = _LEADING_ARTICLE_RE.match(display)
+    word = _last_word(before)
+    if (opening and word and before[word.end(1):].strip(" \t") == ""
+            and word.group(1).lower() == opening.group(1).lower()):
+        return _cut_last_word(before, display)
+    return before, display
+
+
 def fit_sentence_edge(display: str, following: str, *,
                       declared: bool) -> tuple[str, int]:
     """Return ``(display, chars_of_following_to_drop)`` for a text fact."""
@@ -3591,6 +3617,9 @@ _STATUS_FACT_KEYS = frozenset({
     _SAMPLES_STATUS_KEY, _SAMPLES_NOT_RECORDED_KEY,
 })
 _ABSENT = "\x00"
+# The model's own joint before a dropped status slot ("chat: {status}",
+# "chat ({status})", "chat, {status}"): it goes with the slot.
+_STATUS_CONNECTOR_RE = re.compile(r"[ \t]*[:,(\u2014\u2013][ \t]*$")
 
 
 def is_status_fact(key: str, fact: dict | None) -> bool:
@@ -3675,6 +3704,7 @@ def interpolate_template(template: str, facts: dict[str, dict], *,
     out: list[str] = []
     position = 0
     prose = None
+    seen_status: set[str] = set()
     drafts = ({draft["start"]: draft
                for draft in _read_drafts(template, tuple(plan_lines))}
               if plan_lines else {})
@@ -3706,21 +3736,36 @@ def interpolate_template(template: str, facts: dict[str, dict], *,
             sentence = _prose_text(str(fact["display"]))
             if prose is None:
                 prose = _literal_prose(template)
-            if sentence and sentence in prose:
+            # Dropped when the prose already holds the sentence (verbatim, or
+            # without its full stop: "...from this chat: {status}."), or when
+            # the slot was already rendered once in this answer.
+            if sentence and (sentence in prose
+                             or (sentence.endswith(".")
+                                 and sentence[:-1] in prose)
+                             or token in seen_status):
+                connector = _STATUS_CONNECTOR_RE.search(segment)
+                if connector:
+                    segment = segment[:connector.start()]
+                    if template[position:position + 1] == ")":
+                        position += 1
                 following = template[position:]
                 gap = len(following) - len(following.lstrip(" \t"))
                 if following[gap:].strip():
                     position += gap
                     out.append(segment)
+                    if connector and following[gap:gap + 1].isalnum():
+                        out.append(" ")
                 else:
                     out.append(segment.rstrip(" \t"))
                     position = len(template)
                 continue
+            seen_status.add(token)
         rendered = str(fact["display"])
         end = match.end()
         if fact.get("field") == "period_label":
             segment, rendered = fit_period_label(segment, rendered)
         elif isinstance(fact.get("value"), str):
+            segment, rendered = fit_leading_article(segment, rendered)
             rendered, skip = fit_sentence_edge(
                 rendered, template[end:],
                 declared=token.startswith(_DECLARED_KEY_PREFIX))

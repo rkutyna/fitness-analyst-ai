@@ -387,6 +387,12 @@ _FALLBACK_CLOSING = ("Try asking about one thing at a time, or a shorter "
 # text from the refused answer.
 _FALLBACK_NUMBER = ("My wording included a number I couldn't trace to your "
                     "records, so I'm not showing it.")
+# A figure refused only because it repeats the question's own number while
+# the plan's lines are in force: it was the person's, so it is not called
+# untraceable.
+_FALLBACK_QUESTION_ECHO = ("My reply repeated a number from your question "
+                           "rather than one from your records or your plan, "
+                           "so I'm not showing it.")
 _FALLBACK_MALFORMED = ("My answer wasn't put together correctly, so I'm not "
                        "showing it.")
 _FALLBACK_CLAIM = ("My reply made a claim about your data that I couldn't "
@@ -480,7 +486,9 @@ def _fallback_answer(verification: dict | None = None) -> str:
         # A refused key is the real cause. The reason it leaves behind ("no
         # tool-call ledger") would tell the owner that nothing was looked up,
         # which is the symptom, so the cause sentence wins over it.
-        if verification.get("cause") != "provider_key_refused":
+        if verification.get("question_echo"):
+            middle = _FALLBACK_QUESTION_ECHO
+        elif verification.get("cause") != "provider_key_refused":
             middle = _fallback_reason_sentences().get(reason, "")
         if not middle and reason.startswith("conversational answer "):
             middle = _FALLBACK_CLAIM
@@ -1727,6 +1735,8 @@ def _note_drafts(verification: dict, scan: dict) -> None:
     if scan.get("plan_lines_in_force"):
         verification["plan_lines_in_force"] = scan["plan_lines_in_force"]
         verification["drafts"] = [d["text"] for d in scan.get("drafts") or []]
+    if scan.get("question_echo"):
+        verification["question_echo"] = True
 
 
 _DRAFT_FALLBACK_LEAD = (
@@ -1754,8 +1764,11 @@ def _plan_line_fallback(plan_lines: tuple, as_of: str,
     chosen = [line for line in chosen if line.get("dosed", True)] or chosen
     listed = "; ".join(dict.fromkeys(line["display"].rstrip(" .;")
                                      for line in chosen))
+    # A line that already ends its own sentence (".", or ".)" after a
+    # parenthesis) gets no second full stop.
+    stop = "" if re.search(r"[.!?][)\u201d\"']?$", listed) else "."
     return ((_DRAFT_FALLBACK_LEAD if draft else "")
-            + f"Your plan for {chosen[0]['when']}: {listed}. "
+            + f"Your plan for {chosen[0]['when']}: {listed}{stop} "
             + fact_template.PLAN_DOSE_STATUS_SENTENCE)
 
 

@@ -803,7 +803,7 @@ def _health(ctx, corpus_path: str | None = None):
             # Explicit, additive capability tokens: a client gates a feature
             # on its token being present, never on parsing engine_build, and
             # an older client ignores the list. Tokens are only ever added.
-            "capabilities": list(CAPABILITIES),
+            "capabilities": sorted(CAPABILITIES),
             "openrouter_api_key_source": llm.OPENROUTER_API_KEY_SOURCE,
             **_corpus_status(corpus_path)}
     if payload["workout_elevation_supported"]:

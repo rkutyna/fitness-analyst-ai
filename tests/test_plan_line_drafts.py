@@ -788,3 +788,74 @@ def test_unfetched_lines_refuse_only_the_sets_and_reps_of_a_mixed_answer():
                 question=question)["unbacked_numbers"] == ["three", "ten"]
     assert scan(template, plan_lines=_lazy(True),
                 question=question)["unbacked_numbers"] == ["three", "ten", "forty"]
+
+
+ECHO_TEXT = ("I couldn't give you an answer I could check against your data. "
+             "My reply repeated a number from your question rather than one "
+             "from your records or your plan, so I'm not showing it. Try "
+             "asking about one thing at a time, or a shorter period.")
+PLAN_TEXT = ("Your plan for Tuesday, April 7: 3 × 10 goblet squat (25 lb); "
+             "3 × 8 push-up. I can't change the sets, reps or weights of "
+             "sessions already in your plan from this chat.")
+
+
+@pytest.mark.parametrize("question,template,text", [
+    ("I slept eight hours. Is that fine before lifting?",
+     "Yes, eight hours is fine.", ECHO_TEXT),
+    ("Should I do three sets or four?", "Yes, three.", ECHO_TEXT),
+    ("Can I do four sets today?",
+     "You asked about four sets: stay with the plan.", PLAN_TEXT),
+], ids=["non-dose-echo", "bare-echo", "dose-echo"])
+def test_a_refused_echo_of_the_question_is_not_called_untraceable(
+        vault, tmp_path, monkeypatch, question, template, text):
+    """With a dosed line fetched the question's numbers back nothing, but the
+    number was the person's own: a non-dose echo says so, a dose echo gets
+    the day's lines and the status sentence. Neither says 'couldn't trace'."""
+    result, _ = _run(monkeypatch, vault, tmp_path, PLAN_ENTRIES,
+                     ["ack", template, template], question=question)
+    assert result["mode"] == "fallback"
+    assert result["verification"]["question_echo"] is True
+    assert result["text"] == text
+
+
+def test_a_figure_not_in_the_question_is_still_untraceable(
+        vault, tmp_path, monkeypatch):
+    result, _ = _run(monkeypatch, vault, tmp_path, PLAN_ENTRIES,
+                     ["ack", "Yes, nine hours is fine.", "Yes, nine hours is fine."],
+                     question="I slept eight hours. Is that fine before lifting?")
+    assert "question_echo" not in result["verification"]
+    assert "couldn't trace" in result["text"]
+
+
+STATUS = "{%s}" % ft.PLAN_DOSE_STATUS_KEY
+STATUS_SENTENCE = ft.PLAN_DOSE_STATUS_SENTENCE
+
+
+@pytest.mark.parametrize("template,text", [
+    # The live run's shapes: the sentence copied without its full stop, then
+    # joined to the slot.
+    (STATUS_SENTENCE[:-1] + ": " + STATUS + ".", STATUS_SENTENCE),
+    (STATUS_SENTENCE[:-1] + " (" + STATUS + "), but rest well.",
+     STATUS_SENTENCE[:-1] + ", but rest well."),
+    (STATUS_SENTENCE[:-1] + ", so keep it as written: " + STATUS + ".",
+     STATUS_SENTENCE[:-1] + ", so keep it as written."),
+    # The same slot cited twice: the second renders as nothing.
+    (STATUS + " Keep the session as written. " + STATUS,
+     STATUS_SENTENCE + " Keep the session as written."),
+], ids=["colon", "parenthesis", "later-colon", "cited-twice"])
+def test_the_status_sentence_reaches_the_reader_once(template, text):
+    facts = {**FACTS, **ft.plan_dose_status_fact()}
+    assert ft.interpolate_template(template, facts) == text
+
+
+@pytest.mark.parametrize("template,text", [
+    ("Today is a {kind}.", "Today is a training day."),
+    ("A {kind} today.", "A training day today."),
+    ("Today is {kind}.", "Today is a training day."),
+    ("Take a break; {kind} follows.", "Take a break; a training day follows."),
+])
+def test_a_doubled_article_before_a_text_fact_is_dropped(template, text):
+    facts = {"plan/x/kind": {"display": "a training day",
+                             "value": "a training day", "path": "plan/x/kind"}}
+    assert ft.interpolate_template(template.replace("{kind}", "{plan/x/kind}"),
+                                   facts) == text

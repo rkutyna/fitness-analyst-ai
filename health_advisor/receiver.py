@@ -65,6 +65,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from . import CAPABILITIES as _engine_capabilities
 from . import build_info
 from . import db
 from . import chat
@@ -742,23 +743,11 @@ def _corpus_status(corpus_path: str | None) -> dict:
     return {"corpus_configured": True, "corpus_version": version}
 
 
-# What this server accepts that an older one does not, as short stable tokens
-# on /health:
-#   history_backfill_slack_day -- the history-backfill lane accepts a daily
-#     total or statistic exactly DAILY_TOTAL_REPULL_WINDOW_DAYS before the
-#     pull (an older server refuses that day), so a client may end its history
-#     backfill one day later.
-#   history_waiting_hold -- /v1/ingest takes an optional `history_waiting`
-#     list and keeps the first-history compaction hold while it names types
-#     still owed (an older server's strict parser refuses the unknown field
-#     with 400, so a client sends it only when it sees this token).
-#   plan_line_drafts -- the ask path takes host hooks for structured plan
-#     lines and the draft slot (fact_template.register_plan_lines_source,
-#     register_draft_policy, register_structured_line_reader,
-#     register_draft_vocabulary); a host registers them only when it sees this
-#     token, and can say so in one sentence on an older engine.
-CAPABILITIES = ("history_backfill_slack_day", "history_waiting_hold",
-                "plan_line_drafts")
+# What this engine accepts that an older one does not, as short stable tokens
+# on /health. The one list lives in the package (health_advisor.CAPABILITIES,
+# where each token is described) so a consumer can read it without importing
+# the receiver; this is the same object, not a copy.
+CAPABILITIES = _engine_capabilities
 
 
 def _health(ctx, corpus_path: str | None = None):

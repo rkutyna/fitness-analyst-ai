@@ -332,7 +332,7 @@ def longest_block_from_buckets(buckets: list[dict], bridge: bool = True,
 
 
 def session_local_date(conn, start_utc: str, end_utc: str) -> str:
-    """The local date a session window is graded on (downstream #683).
+    """The local date a session window is graded on.
 
     The workout row's own ``local_date`` (derived at ingest from the sample's
     original offset, the date every day-keyed reader files the session under)
@@ -364,7 +364,7 @@ def block_ceiling_for_session(conn, start_utc: str, end_utc: str,
                               on: str | date | None = None) -> float:
     """The block line a session is graded by: the one in force on its local date.
 
-    Downstream #683 ("grade at what the plan said at the time"). A vault with
+    Grade at what the plan said at the time. A vault with
     no dated history takes the undated ceiling without resolving a date, so
     its figures are exactly what they were before the history existed.
     """
@@ -381,8 +381,8 @@ def longest_block_minutes(conn, start_utc: str, end_utc: str,
 
     Block LENGTH does not depend on the qualification line, so this never
     reads it: a reader that needs only the length (``derive``'s daily block
-    row) cannot be stopped by the line's dated history, valid or not
-    (downstream #683). The ceiling handed to the pure function is a
+    row) cannot be stopped by the line's dated history, valid or not.
+    The ceiling handed to the pure function is a
     placeholder whose only effect is on ``qualified_min``, which is dropped.
     """
     return longest_block_from_buckets(
@@ -409,7 +409,7 @@ def longest_block(conn, start_utc: str, end_utc: str, bridge: bool = True,
     HRs) is returned, ``qualified_min`` and ``qualified_is_longest`` are
     ``None`` and ``line`` is ``LINE_INVALID``. Like ``hr: "not_synced"``, a
     ``None`` here then does not mean "too hard"; a grader states that the
-    block cannot be graded. Downstream #683.
+    block cannot be graded.
     """
     buckets = mx.bucket_series(conn, start_utc, end_utc)
     try:
@@ -425,7 +425,7 @@ def longest_block(conn, start_utc: str, end_utc: str, bridge: bool = True,
 
 
 #: ``longest_block``'s ``line`` value when the stored block-line history is
-#: invalid and no block can be graded (downstream #683).
+#: invalid and no block can be graded.
 LINE_INVALID = "invalid"
 
 

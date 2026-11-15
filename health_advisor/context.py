@@ -228,8 +228,8 @@ class VaultContext:
         it -- there is no default applied here.
 
         ``block_qualify_hr_max`` is the vault's UNDATED block line, not "the
-        line": once ``block_qualify_hr_max_history`` is declared (downstream
-        #683, ``[{"from", "bpm"}]``, ``bpm`` null for "no dated line") the
+        line": once ``block_qualify_hr_max_history`` is declared
+        (``[{"from", "bpm"}]``, ``bpm`` null for "no dated line") the
         undated value only answers days the history does not cover. The line
         for a given day is ``metrics.block_qualify_hr_max(conn, on=day)``, the
         resolution every grader uses. A stored history that fails validation

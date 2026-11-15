@@ -187,7 +187,7 @@ def _session_line(conn: sqlite3.Connection, workout: sqlite3.Row) -> dict:
         "observations": [],
     }
     if block.get("line") == analysis.LINE_INVALID:
-        # Downstream #683: the null qualified figure is "cannot be graded",
+        # The null qualified figure is "cannot be graded",
         # never "nothing qualified".
         line["block_line"] = analysis.LINE_INVALID
     return line

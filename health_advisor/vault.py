@@ -720,7 +720,7 @@ def set_block_qualify_hr_max(
     Without ``effective_from`` and without a dated history (below) this is
     the one undated value, read for every day, exactly as it always was.
 
-    Downstream #683: once a vault has a dated history, the undated value no
+    Once a vault has a dated history, the undated value no
     longer decides any day on or after the history's first ``from``, so
     rewriting it would change nothing the user sees while appearing to
     succeed. Changing the line is then a NEW DATED ENTRY: pass
@@ -764,7 +764,7 @@ def set_block_qualify_hr_max(
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(ceiling),))
 
 
-# Downstream #683: a grading rule is read as of the graded day. The ceiling
+# A grading rule is read as of the graded day. The ceiling
 # above is ONE value for every date; a plan that changed its block line has a
 # dated history instead, stored under this key as a JSON step function
 # ``[{"from": "YYYY-MM-DD", "bpm": <float>}, ...]``, strictly increasing in
@@ -781,7 +781,7 @@ BLOCK_QUALIFY_HR_MAX_HISTORY_KEY = "block_qualify_hr_max_history"
 
 
 class BlockLineHistoryInvalid(ValueError):
-    """The stored block-line history does not validate (downstream #683).
+    """The stored block-line history does not validate.
 
     Raised on READ. Grading every day at the undated ceiling instead would
     re-grade the past silently, so a grader must not catch this and fall
@@ -804,7 +804,7 @@ def _checked_ceiling(value) -> float:
 
 
 def _checked_history(entries) -> tuple[tuple[date, float | None], ...]:
-    """Validate a block-line history; refuse rather than guess (downstream #683)."""
+    """Validate a block-line history; refuse rather than guess."""
     if isinstance(entries, (str, bytes, dict)) or not isinstance(entries, Iterable):
         raise ValueError("block_qualify_hr_max_history must be a list of entries")
     out: list[tuple[date, float]] = []
@@ -904,7 +904,7 @@ def set_block_qualify_hr_max_history(conn: sqlite3.Connection, entries) -> None:
 
 
 def _carry_block_line_history(conn: sqlite3.Connection, raw: str) -> None:
-    """Carry a block-line history into a rebuilt vault (downstream #683).
+    """Carry a block-line history into a rebuilt vault.
 
     A valid history goes through the validating writer. A stored one that
     already fails validation is carried byte for byte and logged: a rebuild

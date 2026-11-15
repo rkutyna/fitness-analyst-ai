@@ -1,4 +1,4 @@
-"""One resolution of the block line, a gap marker, and failing closed (downstream #683).
+"""One resolution of the block line, a gap marker, and failing closed.
 
 Second round on the dated block line. Three properties, every value and date
 invented:

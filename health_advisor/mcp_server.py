@@ -3730,13 +3730,13 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
                 # is null for a reason the model must not read as "too hard".
                 entry.update(hr=block["hr"], note=NOT_SYNCED_HR_NOTE)
             elif block.get("line") == A.LINE_INVALID:
-                # Downstream #683: the stored history is invalid. The structure
+                # The stored history is invalid. The structure
                 # is measured; the mean-HR verdict is withheld, never judged at
                 # another line, and the null must not read as "too hard".
                 entry.update(block_line=BLOCK_LINE_INVALID,
                              note=BLOCK_LINE_INVALID_NOTE)
             sessions.append(entry)
-        # Downstream #683: the line in force on this day, the one its
+        # The line in force on this day, the one its
         # sessions were just graded by; none at all when it is invalid.
         try:
             hr_ceiling = A.mx.block_qualify_hr_max(conn, on=day)
@@ -3773,7 +3773,7 @@ def get_block_structure(ctx: VaultContext, day: str) -> dict:
                    else {"block_line": BLOCK_LINE_INVALID})}
     best = max(measured, key=lambda s: s["longest_block_min"])
     if hr_ceiling is None:
-        # Downstream #683: no line, so no qualified figure for the day either;
+        # No line, so no qualified figure for the day either;
         # the lengths above stand and the day says why it is not graded.
         return {
             "day": day, "sessions": sessions, "excluded_count": excluded,

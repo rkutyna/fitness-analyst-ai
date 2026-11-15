@@ -1,4 +1,4 @@
-"""The block-qualification line is read as of the graded day (downstream #683).
+"""The block-qualification line is read as of the graded day.
 
 The rule: a grading threshold changed by decision applies forward only, so a
 run is qualified by the block line in force on its own local date. The engine
@@ -195,7 +195,7 @@ def _qualified(tools, day):
 
 
 def test_without_a_history_every_run_is_graded_at_the_one_value(oracle_vault, tools):
-    """Column (a): no history declared, so this is the behaviour before #683."""
+    """Column (a): no history declared, so this is the behaviour before the dated line."""
     for local, _base, _specs, single, _asof in ORACLE:
         out = tools.get_block_structure(day=local)
         assert out["qualified_block_min"] == single, local

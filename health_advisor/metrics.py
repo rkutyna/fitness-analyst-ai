@@ -647,7 +647,7 @@ DEFAULT_BLOCK_QUALIFY_HR_MAX = 150.0
 
 
 def block_qualify_hr_max_in_force(history, undated: float, on) -> float:
-    """The block line in force on local date ``on`` (downstream #683).
+    """The block line in force on local date ``on``.
 
     ``history`` is ``((from, bpm), ...)`` strictly increasing in ``from``, as
     ``vault.block_qualify_hr_max_history`` returns it, or ``None``. The value
@@ -681,8 +681,8 @@ def block_qualify_hr_max(conn, on=None) -> float:
     """The block-qualification HR ceiling, as of local date ``on`` when given.
 
     Undated (``on=None``) it is the vault ceiling, or
-    DEFAULT_BLOCK_QUALIFY_HR_MAX when undeclared, exactly as before
-    downstream #683. Dated, a declared ``vault.block_qualify_hr_max_history``
+    DEFAULT_BLOCK_QUALIFY_HR_MAX when undeclared, exactly as before a
+    dated history existed. Dated, a declared ``vault.block_qualify_hr_max_history``
     decides the days it covers (``block_qualify_hr_max_in_force``). Once a
     history exists the undated value is only the fallback for uncovered
     days, so anything that states "the line" for a day passes ``on``. A

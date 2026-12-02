@@ -17,7 +17,10 @@ every backend below is chosen by naming it (#99).
   `HA_OPENROUTER_REASONING=on|off|low`; an unset or invalid value refuses
   startup. `on`/`off` send OpenRouter's boolean `{"reasoning": {"enabled": …}}`;
   `low` sends its effort form, `{"reasoning": {"effort": "low"}}`, which the
-  boolean cannot express.
+  boolean cannot express. A model whose approved endpoints differ in what they
+  accept (Claude Haiku 5.5: no sampling parameters, explicit prompt caching,
+  reasoning replayed with tool results) has a request profile in
+  OPENROUTER_WIRE_PROFILES; every other model's body is unchanged.
   Added on #128, because the rebuilt host runs neither of the other two
   backends. Naming it opts into the engine's built-in OpenRouter profile: the
   host is openrouter.ai and the provider pin is checked against the reviewed
@@ -51,6 +54,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 import urllib.parse
@@ -570,6 +574,45 @@ APPROVED_OPENROUTER_PROVIDERS = {
     # OPENROUTER_PROVIDER_TAGS, so the response check needs no new entry.
     "minimax/minimax-m3.1-flash": frozenset({
         "together", "parasail/fp8"}),
+    # ADMITTED 2026-12-02 -- the two endpoints OpenRouter itself lists as zero
+    # data retention for this model, and no others. Evidence, read that day
+    # from OpenRouter's public pages:
+    #   - GET /api/v1/models/anthropic/claude-haiku-5.5/endpoints lists five
+    #     endpoints (model `anthropic/claude-haiku-5.5-20261007`), all at the
+    #     same price: `google-vertex/global` (provider "Google"),
+    #     `amazon-bedrock` ("Amazon Bedrock"), `azure/global` ("Azure"),
+    #     `anthropic` ("Anthropic") and `claude-on-aws` ("Claude Platform on
+    #     AWS").
+    #   - GET /api/v1/endpoints/zdr lists exactly two of them,
+    #     `google-vertex/global` and `amazon-bedrock`, each with
+    #     `safety_retention: false`.
+    #   - OpenRouter's provider-logging page lists Google Vertex and Amazon
+    #     Bedrock as zero retention and not training on prompts.
+    # Both criteria hold for both, and the price equals every other endpoint's
+    # (so the throughput-or-price half is not where any alternative wins).
+    #
+    # REFUSED, and the reason is recorded so it is not re-proposed on price:
+    # `anthropic` and `claude-on-aws` retain prompts for 30 days per that page.
+    # `azure/global` is listed as zero retention and no training at the
+    # PROVIDER level, but its endpoint for this model is NOT in the ZDR
+    # endpoint list; with `zdr: true` OpenRouter would refuse it anyway, and an
+    # endpoint the hard filter excludes has no business in the allow-list.
+    #
+    # The tags are the exact endpoint slugs. OpenRouter's provider-routing docs
+    # match a slug by prefix segment: `google-vertex/global` selects only that
+    # region's standard endpoint (a bare `google-vertex` would select every
+    # Vertex region, including any later one that is not ZDR-listed).
+    # `amazon-bedrock` is that endpoint's own slug and has no narrower form.
+    #
+    # NOT LIKE THE ENTRIES ABOVE ON THE WIRE: neither endpoint lists
+    # `temperature`, `top_p` or `presence_penalty`, so under
+    # `require_parameters: true` the engine's ordinary sampling profile would
+    # find no endpoint (the `reka/fp4` failure above). The model's request
+    # profile lives in OPENROUTER_WIRE_PROFILES below. Bedrock also lacks
+    # `structured_outputs`; the engine sends neither that nor
+    # `response_format`, so both endpoints carry every request it makes.
+    "anthropic/claude-haiku-5.5": frozenset({
+        "google-vertex/global", "amazon-bedrock"}),
 }
 # `coreweave/fp8` and `together` are green-shield on OpenRouter's provider table and carry these
 # tags on the Flash listing, but were NOT serving V4 Pro when the endpoints
@@ -590,7 +633,67 @@ OPENROUTER_PROVIDER_TAGS = {
     "CoreWeave": frozenset({"coreweave/fp8"}),
     "Together": frozenset({"together"}),
     "Relace": frozenset({"relace/fp4"}),
+    # 2026-12-02, for anthropic/claude-haiku-5.5. Every name above equals the
+    # provider's `name` in OpenRouter's GET /api/v1/providers, which is also
+    # the endpoints API's `provider_name`; for these two that is "Google"
+    # (slug `google-vertex`) and "Amazon Bedrock" (slug `amazon-bedrock`).
+    # "Google Vertex" is the label OpenRouter's own provider table shows for
+    # the same slug, mapped so a response carrying that spelling is not
+    # refused; it names no other provider. A display name cannot tell Vertex
+    # regions apart, so the region boundary is the request's `only` list and
+    # its `zdr: true` filter, not this check.
+    "Google": frozenset({"google-vertex/global"}),
+    "Google Vertex": frozenset({"google-vertex/global"}),
+    "Amazon Bedrock": frozenset({"amazon-bedrock"}),
 }
+
+# Per-model request profile on the OpenRouter wire (2026-12-02). A model
+# absent from this table gets the engine's ordinary body, byte for byte:
+# `_DEFAULT_WIRE_PROFILE` is exactly what every request carried before.
+#
+#   sampling_keys     which keys of the sampling profile go on the wire. An
+#                     approved endpoint must list every parameter the request
+#                     carries (`require_parameters: true`), so a model whose
+#                     endpoints list none sends none.
+#   explicit_cache    add OpenRouter's top-level `cache_control` to multi-turn
+#                     tool-loop requests. Anthropic models cache only when
+#                     asked (`supports_implicit_caching: false` on every
+#                     endpoint); OpenRouter applies the top-level field on
+#                     both Vertex and Bedrock. Single-shot calls are left
+#                     uncached: a cache write costs 1.25x input and a prompt
+#                     sent once is never read back. OpenRouter's ZDR policy
+#                     does not count an in-memory prompt cache as retention.
+#   replay_reasoning  echo an assistant turn's `reasoning_details` back with
+#                     its tool results, unchanged, as OpenRouter's reasoning
+#                     docs ask for Claude. A turn whose history is later
+#                     edited (elision, compaction) drops the blocks from the
+#                     edit on, because a thinking block is valid only while
+#                     everything before it is unchanged.
+#
+# Nothing here touches the `provider` block or the reasoning mode: those stay
+# the D15 controls they are for every model.
+class _WireProfile(NamedTuple):
+    sampling_keys: tuple[str, ...]
+    explicit_cache: bool
+    replay_reasoning: bool
+
+
+_DEFAULT_WIRE_PROFILE = _WireProfile(
+    sampling_keys=("temperature", "top_p", "presence_penalty"),
+    explicit_cache=False, replay_reasoning=False)
+
+OPENROUTER_WIRE_PROFILES = {
+    # Claude Haiku 5.5 rejects non-default temperature/top_p, and neither
+    # approved endpoint lists any sampling parameter. Its thinking is adaptive
+    # and on by default; `reasoning` (the one global knob) still decides it.
+    "anthropic/claude-haiku-5.5": _WireProfile(
+        sampling_keys=(), explicit_cache=True, replay_reasoning=True),
+}
+
+
+def _openrouter_wire_profile(model: str | None) -> _WireProfile:
+    """The request profile for one OpenRouter model (default: unchanged)."""
+    return OPENROUTER_WIRE_PROFILES.get(model, _DEFAULT_WIRE_PROFILE)
 
 # D15 (#138): the provider pin says who OpenRouter routes to. It says nothing
 # about who receives the request in the first place, and HA_OPENROUTER_URL is an
@@ -2493,11 +2596,17 @@ def _submit_answer_decode(call: dict):
 # every backend.
 # ---------------------------------------------------------------------------
 
-def _openai_sampling(options: dict | None, *, max_tokens: int | None = None) -> dict:
-    """The subset of an Ollama sampling profile the OpenAI wire accepts."""
+def _openai_sampling(options: dict | None, *, max_tokens: int | None = None,
+                     keys: tuple[str, ...] = _DEFAULT_WIRE_PROFILE.sampling_keys
+                     ) -> dict:
+    """The subset of an Ollama sampling profile the OpenAI wire accepts.
+
+    ``keys`` narrows that subset for an OpenRouter model whose endpoints do not
+    list every sampling parameter (OPENROUTER_WIRE_PROFILES); ``max_tokens`` is
+    a completion cap, not sampling, and is sent whatever ``keys`` says.
+    """
     source = options or GROUNDED_OPTS
-    sampling = {key: source[key] for key in
-                ("temperature", "top_p", "presence_penalty") if key in source}
+    sampling = {key: source[key] for key in keys if key in source}
     if max_tokens is not None:
         sampling["max_tokens"] = max_tokens
     return sampling
@@ -2689,7 +2798,8 @@ def _openrouter_ready(on_log=None) -> bool:
 def _openai_chat_payload(messages: list[dict], *, model: str,
                          reasoning_mode: str | None, options: dict | None,
                          max_tokens: int | None, tools=None,
-                         providers: str | None = None) -> dict:
+                         providers: str | None = None,
+                         cache: bool = False) -> dict:
     """The JSON body of one OpenAI-dialect chat request.
 
     ``reasoning_mode`` is the stated OpenRouter mode, and ``None`` selects the
@@ -2698,9 +2808,17 @@ def _openai_chat_payload(messages: list[dict], *, model: str,
     ``providers`` is handed to :func:`_openrouter_provider` unchanged (``None``
     meaning the process pin), and the block is added only when it is non-empty.
     Key order is part of the wire and is kept: model, messages, stream,
-    reasoning, sampling, tools, tool_choice, provider.
+    reasoning, sampling, tools, tool_choice, cache_control, provider.
+
+    On OpenRouter the model's wire profile (OPENROUTER_WIRE_PROFILES) decides
+    which sampling keys are sent and whether ``cache`` -- the caller saying the
+    prefix will be sent again -- adds the top-level ``cache_control``. The
+    bring-your-own endpoint keeps the default profile whatever its model is
+    named: that table describes OpenRouter's endpoints, not the operator's.
     """
     openrouter = reasoning_mode is not None
+    profile = (_openrouter_wire_profile(model) if openrouter
+               else _DEFAULT_WIRE_PROFILE)
     payload = {
         "model": model,
         "messages": messages,
@@ -2708,10 +2826,13 @@ def _openai_chat_payload(messages: list[dict], *, model: str,
     }
     if openrouter:
         payload["reasoning"] = _openrouter_reasoning_field(reasoning_mode)
-    payload.update(_openai_sampling(options, max_tokens=max_tokens))
+    payload.update(_openai_sampling(options, max_tokens=max_tokens,
+                                    keys=profile.sampling_keys))
     if tools:
         payload["tools"] = list(tools)
         payload["tool_choice"] = "auto"
+    if cache and profile.explicit_cache:
+        payload["cache_control"] = {"type": "ephemeral"}
     if openrouter:
         provider = _openrouter_provider(providers)
         if provider:
@@ -2743,9 +2864,14 @@ def _openrouter_post(messages: list[dict], *, tools, timeout, options=None,
         # Standard fields only; OpenRouter's go to OpenRouter alone (#79).
         model, providers = OPENAI_COMPAT_MODEL, ""
         reasoning_mode = None
+    # Every caller here is a multi-turn loop, so a tool turn's prefix is sent
+    # again on the next turn: the case the explicit cache is for.
     payload = _openai_chat_payload(
         wire_messages, model=model, reasoning_mode=reasoning_mode,
-        options=options, max_tokens=max_tokens, tools=tools)
+        options=options, max_tokens=max_tokens, tools=tools,
+        cache=bool(tools))
+    replay_reasoning = (openrouter
+                        and _openrouter_wire_profile(model).replay_reasoning)
     call_started = time.monotonic()
     data = {}
     finish_reason = None
@@ -2761,6 +2887,10 @@ def _openrouter_post(messages: list[dict], *, tools, timeout, options=None,
         msg = choice.get("message") or {}
         if isinstance(msg, dict):
             msg = {**msg, "_finish_reason": finish_reason}
+            if replay_reasoning:
+                # Private (underscore) key: read by _openai_assistant_turn,
+                # never sent.
+                msg["_replay_reasoning"] = True
         prompt_tokens = int((data.get("usage") or {}).get("prompt_tokens") or 0)
         return msg, prompt_tokens
     finally:
@@ -2805,6 +2935,13 @@ def _openai_assistant_turn(msg: dict, turn: int) -> tuple[dict, list[dict]]:
     calls one tool twice with different arguments is mispaired without it. A
     provider that omits the id gets a synthetic one, used consistently in both
     halves of the pair.
+
+    The one exception is ``reasoning_details``, echoed unchanged when the
+    turn came from a model whose wire profile replays reasoning
+    (``_replay_reasoning``, set by :func:`_openrouter_post`): OpenRouter's
+    documented way to hand a Claude turn's thinking back with its tool
+    results. It is never copied into ``content``, so it cannot become part of
+    an answer.
     """
     calls: list[dict] = []
     for index, call in enumerate(msg.get("tool_calls") or []):
@@ -2816,7 +2953,24 @@ def _openai_assistant_turn(msg: dict, turn: int) -> tuple[dict, list[dict]]:
     echo = {"role": "assistant", "content": msg.get("content") or ""}
     if calls:
         echo["tool_calls"] = calls
+    details = msg.get("reasoning_details")
+    if msg.get("_replay_reasoning") and isinstance(details, list) and details:
+        echo["reasoning_details"] = details
     return echo, calls
+
+
+def _drop_replayed_reasoning(messages: list[dict], start: int = 0) -> None:
+    """Remove echoed ``reasoning_details`` from ``messages[start:]`` in place.
+
+    A replayed thinking block is valid only while everything sent before it is
+    unchanged, so after a history edit the blocks from the edit on are dropped
+    rather than sent back invalid. A no-op for a history that carries none.
+    """
+    for index in range(max(0, start), len(messages)):
+        if "reasoning_details" in messages[index]:
+            messages[index] = {key: value for key, value
+                               in messages[index].items()
+                               if key != "reasoning_details"}
 
 
 def _tool_result_message(call: dict, name, content: str, *, openai_dialect: bool) -> dict:
@@ -3131,12 +3285,18 @@ def _elide_old_tool_results(messages: list[dict], keep_last_k: int) -> None:
     The stub keeps whatever identifies the result to its backend: `tool_name` on
     Ollama, `tool_call_id` on the OpenAI wire. Dropping the id there would orphan
     the assistant turn that called it and make the next request a 400 — eliding
-    is a size reduction, never a re-pairing."""
+    is a size reduction, never a re-pairing.
+
+    Eliding edits history, so replayed reasoning after the first edited message
+    is dropped (:func:`_drop_replayed_reasoning`)."""
     tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     keep = set(tool_idxs[-keep_last_k:]) if keep_last_k > 0 else set()
+    first_edit = None
     for i in tool_idxs:
         if i in keep or messages[i].get("_elided"):
             continue
+        if first_edit is None:
+            first_edit = i
         original = messages[i]
         name = original.get("tool_name") or original.get("name") or "tool"
         stub = {"role": "tool",
@@ -3148,6 +3308,8 @@ def _elide_old_tool_results(messages: list[dict], keep_last_k: int) -> None:
         else:
             stub["tool_name"] = name
         messages[i] = stub
+    if first_edit is not None:
+        _drop_replayed_reasoning(messages, first_edit + 1)
 
 
 def _compaction_tail(messages: list[dict], keep_last_k: int) -> list[dict]:
@@ -3347,6 +3509,11 @@ def research_loop(prompt, *, ctx, extra_tools, compact_state, think=True, num_ct
                      + compact_state() + "\nCall read_state() if you need detail. Continue; "
                      "record new findings with record_finding."},
                 ] + tail
+                # Every kept turn now follows a rewritten prefix, and so does
+                # the turn just returned, which was generated before it.
+                _drop_replayed_reasoning(messages)
+                msg = {key: value for key, value in msg.items()
+                       if key != "_replay_reasoning"}
                 _log(turn, "compact", f"pec={pec}")
             if msg.get("tool_calls"):
                 if openai_dialect:

@@ -3578,6 +3578,46 @@ def role_mismatches(template: str, facts: dict[str, dict] | None) -> list[dict]:
     return found
 
 
+# --- host template checks ----------------------------------------------------
+#
+# A host can know a fact the engine cannot judge in prose: that a week its plan
+# counted had a missed session, or that the person said they will not do an
+# activity. Without a check, an answer that publishes those facts can still
+# call the week "on plan" or recommend the refused activity, and every gate
+# passes. ``register_template_check`` installs the host's judgement over each
+# template scanned: ``check(template, facts)`` returns "" to admit or a reason
+# to refuse, and a refusal takes the ordinary repair path with that reason as
+# the gate's exact refusal. A check that raises refuses the template: a host
+# defect never passes an answer it was meant to judge. With no check installed
+# nothing changes, and an admitted template's scan result is unchanged.
+_template_checks: list = []
+HOST_CHECK_FAILED_REASON = "host template check failed"
+
+
+def register_template_check(check) -> None:
+    """Install one host check over every scanned template (``None`` clears all).
+
+    ``check(template, facts)`` receives the model's template and the closed
+    fact set, and returns ``""`` or the reason it refuses the template.
+    Registering the same check again is idempotent.
+    """
+    if check is None:
+        _template_checks.clear()
+    elif check not in _template_checks:
+        _template_checks.append(check)
+
+
+def _host_template_refusal(text: str, facts: dict[str, dict] | None) -> str:
+    for check in tuple(_template_checks):
+        try:
+            why = check(text, facts or {})
+        except Exception:      # a host defect refuses, never passes
+            return HOST_CHECK_FAILED_REASON
+        if why:
+            return str(why)
+    return ""
+
+
 def scan_template(template: str, facts: dict[str, dict], *,
                   question: str | None = None,
                   unbacked_numbers: bool = False,
@@ -3714,9 +3754,13 @@ def scan_template(template: str, facts: dict[str, dict], *,
               ADVICE_QUANTITY_REASON if unbacked_advice else
               NUMBER_WORD_REASON if unbacked_prose else
               ROLE_WORD_REASON if roles else "")
+    host = _host_template_refusal(text, facts) if text.strip() else ""
+    if host and not reason:
+        reason = host
     return {
+        **({"host_refusal": host} if host else {}),
         "ok": (not (malformed or unresolved or digits or advice_errors
-                    or unbacked or draft_errors or roles)
+                    or unbacked or draft_errors or roles or host)
                and bool(text.strip())),
         "unbacked_numbers": unbacked,
         "placeholders": keys,

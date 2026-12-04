@@ -776,8 +776,69 @@ def _same_scope(left: dict, right: dict) -> bool:
             == _period_identity(right.get("period")))
 
 
-def _presentation_for(raw: dict, presentations: list[dict]) -> dict | None:
-    """Find the exact sibling presentation leaf for one raw field."""
+def _renders_another_field(raw: dict, presentation: dict,
+                           siblings: list[dict]) -> bool:
+    """Whether ``presentation`` is another raw field's rendering, not ``raw``'s.
+
+    A result row carries ONE ``presentation`` leaf, rendered from one of its
+    fields (a weekly row's ``mean``), beside other metric-owned fields of the
+    same metric and period (the same row's ``total``). Matched by path or by
+    scope alone, that leaf used to be paired with every one of them, so a
+    week's total of 26,387 steps was published with the display "6,597", its
+    daily mean, and "a total of {that fact}" rendered the average as the
+    total. The leaf belongs to ``raw`` unless ``raw``'s own rendering differs
+    from it AND another field's rendering is exactly it. A hand-written
+    display that renders no field at all keeps the old pairing.
+    """
+    metric, shown = raw.get("metric"), presentation.get("value")
+    if not isinstance(metric, str) or not isinstance(shown, str):
+        return False
+    if metrics.format_presentation(metric, raw.get("value"),
+                                   field=raw.get("field") or "value") == shown:
+        return False
+    return any(
+        other is not raw
+        and other.get("metric") == metric
+        and _same_row_or_scope(raw, other)
+        and other.get("field") not in (None, "presentation")
+        and other.get("value") is not None
+        and other.get("value") != raw.get("value")
+        and metrics.format_presentation(
+            metric, other.get("value"),
+            field=other.get("field") or "value") == shown
+        for other in siblings)
+
+
+def _same_row_or_scope(left: dict, right: dict) -> bool:
+    """Two raw entries of one result row (same parent path), or of one
+    explicit (metric, period) scope."""
+    def parent(entry):
+        return str(entry.get("path") or "").rsplit(".", 1)[0]
+    if parent(left) and parent(left) == parent(right):
+        return True
+    return (left.get("period") is not None and right.get("period") is not None
+            and _same_scope(left, right))
+
+
+def _presentation_for(raw: dict, presentations: list[dict],
+                      siblings: list[dict] = ()) -> dict | None:
+    """Find the exact sibling presentation leaf for one raw field.
+
+    ``siblings`` are the record's raw result entries; a presentation that is
+    another of them's rendering is not this field's
+    (``_renders_another_field``). A field-specific ``presentations`` map
+    entry is always this field's own.
+    """
+    found = _presentation_lookup(raw, presentations)
+    if (found is not None and siblings
+            and not str(found.get("path") or "").endswith(
+                ".presentations." + str(raw.get("field") or "") + ".value")
+            and _renders_another_field(raw, found, list(siblings))):
+        return None
+    return found
+
+
+def _presentation_lookup(raw: dict, presentations: list[dict]) -> dict | None:
     raw_path = str(raw.get("path") or "")
     raw_parent = raw_path.rsplit(".", 1)[0]
     field = str(raw.get("field") or "")
@@ -1066,7 +1127,8 @@ def build_fact_set(ledger: list[dict]) -> dict[str, dict]:
     """
     if not isinstance(ledger, list):
         return {}
-    candidates: list[tuple[dict, dict, list[dict], dict[str, str]]] = []
+    candidates: list[tuple[dict, dict, list[dict], dict[str, str],
+                           list[dict]]] = []
     for record in ledger:
         if not isinstance(record, dict) or record.get("result_elided"):
             continue
@@ -1090,7 +1152,7 @@ def build_fact_set(ledger: list[dict]) -> dict[str, dict]:
                 # metric's absolute delta (e.g. mean_delta) is unaffected --
                 # only fields recognized as percent-change are withheld.
                 continue
-            presentation = _presentation_for(entry, presentations)
+            presentation = _presentation_for(entry, presentations, entries)
             period = (entry["period"] if entry["period"] is not None
                       else (presentation or {}).get("period"))
             if period is None:
@@ -1105,14 +1167,14 @@ def build_fact_set(ledger: list[dict]) -> dict[str, dict]:
                 continue
             candidates.append((entry, {"sequence": record.get("sequence"),
                                        "path": entry.get("path")},
-                               presentations, units))
+                               presentations, units, entries))
 
     resolved_candidates: list[tuple[str, dict]] = []
-    for entry, source, presentations, units in candidates:
+    for entry, source, presentations, units, entries in candidates:
         key = fact_key(entry["metric"], entry["period"], entry["field"])
         presentation = entry.get("_presentation")
         if presentation is None:
-            presentation = _presentation_for(entry, presentations)
+            presentation = _presentation_for(entry, presentations, entries)
         if presentation is None:
             display = _display_value(
                 entry["value"], metric=entry["metric"],
@@ -3207,6 +3269,167 @@ _PLAN_LINES_GUIDANCE_TEMPLATE = (
 )
 
 
+# --- A true figure under a false role -------------------------------------
+# Grounding checks a placeholder's VALUE against the fact set, never the ROLE
+# the sentence gives it, so "a daily average of {avg} steps ... for a total
+# of {avg} steps" passes every value check while the second clause is false,
+# and a duration fact cited as "above {minutes}'s threshold" likewise. The
+# scan reads the words governing each resolved placeholder and refuses a
+# role its fact does not carry, so the repair turn (and, failing that, the
+# fallback) runs instead of a false sentence.
+#
+# The rule, deliberately small:
+# * The governing text is the placeholder's own clause, cut at clause
+#   punctuation (.!?;:,() and dashes) and at any other placeholder; of it,
+#   only the four words before the placeholder and the few words right
+#   after it are read.
+# * TOTAL role: the nearest role word before the placeholder is a total word
+#   (total, totalled, sum, summed, altogether), or the words right after it
+#   are "in total", "in all", "altogether" or "total", with only unit-like
+#   words between. An average word nearer the placeholder ("total sleep
+#   averaged {x}", "{x} steps a day in total") decides average instead. It
+#   is refused only for a fact that is itself an average: a field naming
+#   mean/avg/average/median (not a change of one), or a label saying
+#   average/mean/median/per day, and carrying no total/sum word.
+# * THRESHOLD role: "{x}'s threshold", "{x} threshold", "{x} <one word>
+#   cap" (the word not a preposition or article), or "threshold of/at
+#   {x}"; the role words are threshold, cap, limit, ceiling. Refused for a
+#   fact whose own quantity (``_fact_quantity_text``: metric, field, column,
+#   the key's last segment, the label's first four words) names no
+#   threshold-type word (threshold, ceiling, cap, limit, floor, target,
+#   line, bound): "minutes above 150 bpm" is a duration, not a threshold.
+#   "You spent {x} above the cap" is not governed: the cap there is a
+#   different noun from the placeholder.
+# Anything the rule does not read as governed passes: it never refuses on a
+# value, only on a role word next to a fact whose own key and label lack it.
+ROLE_WORD_REASON = "placeholder cited under a role its fact does not carry"
+_ROLE_BOUNDARY_RE = re.compile(r"[.!?;:,()\n—–]|\s-\s|\{[^{}]*\}")
+_ROLE_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)?")
+_TOTAL_WORDS = frozenset({"total", "totals", "totalled", "totaled",
+                          "totalling", "totaling", "sum", "summed",
+                          "altogether"})
+_AVERAGE_WORDS = frozenset({"average", "averages", "averaged", "averaging",
+                            "avg", "mean", "median", "daily", "nightly",
+                            "typical", "per", "typically"})
+_TOTAL_AFTER_RE = re.compile(
+    r"^\s*(?:(?!(?:a|an|the|of|your|my|per|each|every|from|than|out|day|"
+    r"night|week)\b)[A-Za-z]+\s+){0,2}?(?:in\s+total|in\s+all|altogether|"
+    r"total)\b", re.IGNORECASE)
+_AVERAGE_FIELD_TOKENS = frozenset({"mean", "avg", "average", "median"})
+_CHANGE_FIELD_TOKENS = frozenset({"delta", "pct", "change", "diff", "sum",
+                                  "total", "slope"})
+_AVERAGE_LABEL_RE = re.compile(
+    r"\b(?:average|averaged|mean|median|per\s+(?:day|night))\b",
+    re.IGNORECASE)
+_TOTAL_LABEL_RE = re.compile(r"\b(?:total|totals|sum|summed|altogether)\b",
+                             re.IGNORECASE)
+_THRESHOLD_NOUN = r"(?:threshold|cap|limit|ceiling)s?"
+_THRESHOLD_AFTER_RE = re.compile(
+    r"^(?:['’]s?)?\s*(?:(?!(?:above|over|below|under|past|beyond|from|"
+    r"at|of|in|on|to|into|the|a|an|your|my|its|their|with|without|near|than|"
+    r"before|after|was|were|is|are|spent|and|or)\b)[A-Za-z-]+\s+)?"
+    + _THRESHOLD_NOUN + r"\b", re.IGNORECASE)
+_THRESHOLD_BEFORE_RE = re.compile(
+    r"\b" + _THRESHOLD_NOUN + r"\s+(?:of|at|set\s+(?:at|to))\s*$",
+    re.IGNORECASE)
+_THRESHOLD_FACT_RE = re.compile(
+    r"threshold|ceiling|(?<![a-z])cap(?![a-z])|limit|floor|target|"
+    r"(?<![a-z])line(?![a-z])|bound", re.IGNORECASE)
+
+
+def _role_clause(text: str, start: int, end: int) -> tuple[str, str]:
+    """The placeholder's own clause: text before and after, cut at clause
+    punctuation and at any other placeholder."""
+    before, after = text[:start], text[end:]
+    cuts = list(_ROLE_BOUNDARY_RE.finditer(before))
+    if cuts:
+        before = before[cuts[-1].end():]
+    cut = _ROLE_BOUNDARY_RE.search(after)
+    if cut:
+        after = after[:cut.start()]
+    return before, after
+
+
+def _fact_quantity_text(key: str, fact: dict) -> str:
+    """What the fact itself measures: its metric, field and column, the last
+    segment of its key, and the first four words of its label. Not the whole
+    key or label, which also name the fact's scope: an HR-zone fact keyed
+    ``.../above/150/minutes`` and labelled "Minutes with heart rate above
+    150 bpm ..." measures minutes, whatever threshold it is counted over."""
+    label = fact.get("label")
+    head = " ".join(label.split()[:4]) if isinstance(label, str) else ""
+    last = re.split(r"[/|]", key)[-1] if isinstance(key, str) else ""
+    return " ".join(str(part) for part in (
+        fact.get("metric"), fact.get("field"), fact.get("column"), last,
+        head) if part)
+
+
+def _fact_is_average(fact: dict) -> bool:
+    field = str(fact.get("field") or "").lower()
+    tokens = set(re.split(r"[^a-z]+", field))
+    if tokens & _AVERAGE_FIELD_TOKENS and not tokens & _CHANGE_FIELD_TOKENS:
+        return True
+    label = fact.get("label")
+    return (isinstance(label, str) and bool(_AVERAGE_LABEL_RE.search(label))
+            and not _TOTAL_LABEL_RE.search(label))
+
+
+def _fact_carries_total(key: str, fact: dict) -> bool:
+    field = str(fact.get("field") or "").lower()
+    if set(re.split(r"[^a-z]+", field)) & {"sum", "total"}:
+        return True
+    label = fact.get("label")
+    return isinstance(label, str) and bool(_TOTAL_LABEL_RE.search(label))
+
+
+def _total_governs(before: str, after: str) -> str | None:
+    words = [word.lower() for word in _ROLE_WORD_RE.findall(before)][-4:]
+    for word in reversed(words):
+        if word in _AVERAGE_WORDS:
+            return None
+        if word in _TOTAL_WORDS:
+            return word
+    following = _TOTAL_AFTER_RE.match(after)
+    if not following:
+        return None
+    phrase = following.group(0).lower().split()
+    return " ".join(phrase[-2:]) if phrase[-2:-1] == ["in"] else phrase[-1]
+
+
+def _threshold_governs(before: str, after: str) -> str | None:
+    found = _THRESHOLD_AFTER_RE.match(after) or _THRESHOLD_BEFORE_RE.search(before)
+    if not found:
+        return None
+    return re.search(_THRESHOLD_NOUN, found.group(0), re.IGNORECASE).group(0).lower()
+
+
+def role_mismatches(template: str, facts: dict[str, dict] | None) -> list[dict]:
+    """Placeholders cited under a role word their fact does not carry.
+
+    Each item names the placeholder ``key``, the ``role`` ("total" or
+    "threshold") and the governing ``word``. See the rule above; a fact whose
+    own field or label carries the role always passes.
+    """
+    text = template if isinstance(template, str) else ""
+    found: list[dict] = []
+    for match in _PLACEHOLDER_RE.finditer(text):
+        key = match.group(1)
+        fact = (facts or {}).get(key)
+        if not isinstance(fact, dict) or is_status_fact(key, fact):
+            continue
+        before, after = _role_clause(text, match.start(), match.end())
+        word = _total_governs(before, after)
+        if (word and _fact_is_average(fact)
+                and not _fact_carries_total(key, fact)):
+            found.append({"key": key, "role": "total", "word": word})
+            continue
+        word = _threshold_governs(before, after)
+        if word and not _THRESHOLD_FACT_RE.search(
+                _fact_quantity_text(key, fact)):
+            found.append({"key": key, "role": "threshold", "word": word})
+    return found
+
+
 def scan_template(template: str, facts: dict[str, dict], *,
                   question: str | None = None,
                   unbacked_numbers: bool = False,
@@ -3309,6 +3532,7 @@ def scan_template(template: str, facts: dict[str, dict], *,
         else:
             keys.append(token)
     unresolved = [key for key in keys if key not in (facts or {})]
+    roles = role_mismatches(text, facts)
     malformed = "{" in stripped or "}" in stripped
     digits = bool(re.search(r"\d", stripped))
     unbacked_prose = (unbacked_quantities(prose, facts, question=question,
@@ -3340,10 +3564,11 @@ def scan_template(template: str, facts: dict[str, dict], *,
               PLAN_LINE_FIGURE_REASON if plan_line_figure else
               "digit outside placeholder" if digits else
               ADVICE_QUANTITY_REASON if unbacked_advice else
-              NUMBER_WORD_REASON if unbacked_prose else "")
+              NUMBER_WORD_REASON if unbacked_prose else
+              ROLE_WORD_REASON if roles else "")
     return {
         "ok": (not (malformed or unresolved or digits or advice_errors
-                    or unbacked or draft_errors)
+                    or unbacked or draft_errors or roles)
                and bool(text.strip())),
         "unbacked_numbers": unbacked,
         "placeholders": keys,
@@ -3353,6 +3578,7 @@ def scan_template(template: str, facts: dict[str, dict], *,
         # draft answer keeps it off (see the section above).
         "advice_quantities": advice_quantities,
         "unresolved": unresolved,
+        "role_mismatches": roles,
         "digits_outside_placeholders": digits,
         "reason": reason,
         "drafts": [{"slot": d["slot"], "text": d["text"]}

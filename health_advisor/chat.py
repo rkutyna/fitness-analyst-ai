@@ -1717,6 +1717,18 @@ def _fact_template_refusal_detail(template: str, scan: dict,
         return ("; ".join(errors) + ". Correct each of these draft slots or "
                 "remove it, and do not restate what it said in words.")
 
+    roles = [item for item in scan.get("role_mismatches") or []
+             if isinstance(item, dict)]
+    if roles and reason == fact_template.ROLE_WORD_REASON:
+        spans = ", ".join(
+            f"{{{item.get('key')}}} cited as a {item.get('role')} "
+            f"({item.get('word')!r})" for item in roles)
+        return (f"{reason}; {spans}. State each of these facts only as what "
+                "its key and label say it is (an average stays an average, "
+                "a duration stays a duration); for a total or a threshold, "
+                "cite a fact whose own key or label carries it, or leave "
+                "that clause out.")
+
     unresolved = [str(key) for key in scan.get("unresolved") or []]
     if unresolved:
         label = ("unresolved placeholder key" if len(unresolved) == 1

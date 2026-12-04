@@ -275,7 +275,7 @@ KNOWN: dict[str, dict[str, str]] = {
             .sessions[].avg_hr_all_jog .sessions[].avg_hr_longest_block .sessions[].duration_min
         """,
         "AMB": """
-            .hr_ceiling_for_qualifying .sessions[].reps[].mean_hr
+            .sessions[].reps[].mean_hr
             .sessions[].reps[].mean_pace_min_per_mi .sessions[].reps[].minutes
             .sessions[].unbridged_min
         """,

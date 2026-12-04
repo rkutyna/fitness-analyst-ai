@@ -1580,6 +1580,101 @@ def _workout_row_candidates(row: dict, workout: str | None, *, sequence,
     return out
 
 
+# --- the qualifying block line, and blocks that cannot be graded -----------
+#
+# get_block_structure returns ``hr_ceiling_for_qualifying``: the block-mean
+# heart-rate line in force on the day asked about, the one that day's blocks
+# were graded by. Nothing published it, so a turn that had it in context had
+# no placeholder for it, and the answer to "what heart rate do I need to stay
+# under for a block to count" said the records hold no ceiling (absence is
+# not a fact). It is published here as a metric-shaped fact: a pseudo-metric
+# that no vault table carries, keyed by the span of asked-about days the line
+# held over, with the ordinary period-label leaf beside it. Across several
+# calls a run of consecutive asked-about days with one value is one fact, so
+# a line that moved gives one fact per line, each dated from the first day
+# it was seen. A day two calls disagree on publishes nothing and breaks the
+# run around it.
+#
+# When the stored line history is invalid the tool marks the day and its
+# sessions ``block_line: "invalid"``, returns no line and nulls the qualified
+# figures. That status is published as its own status fact (below, beside
+# the samples statuses); here, such a day publishes no qualified figure even
+# if one were present, and its longest block carries a label saying it is
+# the longest continuous block and was not graded, so it cannot stand in for
+# a qualified length.
+BLOCK_LINE_METRIC = "block_qualify_hr_max"
+BLOCK_LINE_FIELD = "hr_ceiling_for_qualifying"
+BLOCK_LINE_INVALID_VALUE = "invalid"
+_BLOCK_LINE_LABEL = (
+    "the qualifying heart-rate line: a block counts when its own mean heart "
+    "rate is at or below this")
+_UNGRADED_LONGEST_LABEL = (
+    "the longest continuous block, not a qualified one: the blocks cannot be "
+    "graded, so no block is judged as qualifying or not")
+
+
+def _leaf_block_line_invalid(value) -> bool:
+    """Whether any ``block_line`` leaf under ``value`` says ``invalid``."""
+    if isinstance(value, dict):
+        return any(
+            (child == BLOCK_LINE_INVALID_VALUE if key == "block_line"
+             else _leaf_block_line_invalid(child))
+            for key, child in value.items())
+    if isinstance(value, list):
+        return any(_leaf_block_line_invalid(child) for child in value)
+    return False
+
+
+def block_line_invalid(result) -> bool:
+    """Whether a tool result says its blocks cannot be graded."""
+    return _leaf_block_line_invalid(result)
+
+
+def _note_block_line(block_lines: dict, result: dict, *, sequence) -> None:
+    """Record the line a get_block_structure result states for its day."""
+    day = _period_date(result.get("day"))
+    value = result.get(BLOCK_LINE_FIELD)
+    if (day is None or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        return
+    block_lines.setdefault(day, []).append((value, sequence))
+
+
+def _block_line_facts(block_lines: dict) -> dict[str, dict]:
+    """One line fact per run of asked-about days holding one line value."""
+    runs: list[list | None] = []
+    for day in sorted(block_lines):
+        values = {value for value, _ in block_lines[day]}
+        if len(values) != 1:
+            runs.append(None)
+            continue
+        value = values.pop()
+        last = runs[-1] if runs else None
+        if last is not None and last[2] == value:
+            last[1] = day
+        else:
+            runs.append([day, day, value, block_lines[day][0][1]])
+    facts: dict[str, dict] = {}
+    for run in runs:
+        if run is None:
+            continue
+        start, end, value, sequence = run
+        period = (start.isoformat() if start == end
+                  else f"{start.isoformat()}:{end.isoformat()}")
+        key = fact_key(BLOCK_LINE_METRIC, period, BLOCK_LINE_FIELD)
+        facts[key] = {
+            "key": key, "metric": BLOCK_LINE_METRIC, "period": period,
+            "field": BLOCK_LINE_FIELD, "value": value, "unit": "bpm",
+            "display": _display_value(value, unit="bpm"),
+            "label": _BLOCK_LINE_LABEL,
+            "source": {"sequence": sequence,
+                       "path": f"$.result.{BLOCK_LINE_FIELD}"},
+        }
+    _add_period_label_facts(facts)
+    return facts
+
+
 def build_workout_facts(ledger: list[dict]) -> dict[str, dict]:
     """Build closed facts for the run-answering tools' per-session numbers.
 
@@ -1610,12 +1705,17 @@ def build_workout_facts(ledger: list[dict]) -> dict[str, dict]:
     series (``get_impact_volume``), and the two can disagree. Publishing it
     under the metric's name would assert an agreement Python has not
     checked.
+
+    ``get_block_structure``'s qualifying line is published here too, as the
+    line facts described above ``_block_line_facts``; a day whose blocks
+    cannot be graded publishes no qualified figure.
     """
     if not isinstance(ledger, list):
         return {}
 
     candidates: list[tuple[str, dict]] = []
     context_candidates: list[tuple[str, dict]] = []
+    block_lines: dict[date, list[tuple[object, object]]] = {}
     for record in ledger:
         if (not isinstance(record, dict) or record.get("result_elided")
                 or record.get("tool_name") not in _WORKOUT_TOOLS):
@@ -1673,6 +1773,8 @@ def build_workout_facts(ledger: list[dict]) -> dict[str, dict]:
             day = result.get("day")
             sessions = result.get("sessions")
             sessions = sessions if isinstance(sessions, list) else []
+            ungraded = block_line_invalid(result)
+            _note_block_line(block_lines, result, sequence=sequence)
             # The day-level "best across sessions" fields belong to exactly
             # one session's type; only safe to name when that is unambiguous
             # (one session that day). A multi-session day withholds these
@@ -1682,10 +1784,16 @@ def build_workout_facts(ledger: list[dict]) -> dict[str, dict]:
                     day, sessions[0].get("workout_type"))
                 for raw_field, unit in (("longest_block_min", "min"),
                                         ("qualified_block_min", "min")):
+                    # Blocks that cannot be graded publish no qualified
+                    # figure at all, whatever the result carries.
+                    if ungraded and raw_field == "qualified_block_min":
+                        continue
                     candidate = _workout_candidate(
                         solo_workout, raw_field, result.get(raw_field), unit,
                         sequence=sequence, path=f"$.result.{raw_field}")
                     if candidate is not None:
+                        if ungraded:
+                            candidate[1]["label"] = _UNGRADED_LONGEST_LABEL
                         candidates.append(candidate)
             for session_index, session in enumerate(sessions):
                 if not isinstance(session, dict):
@@ -1715,6 +1823,7 @@ def build_workout_facts(ledger: list[dict]) -> dict[str, dict]:
         for key, fact in _publish_unambiguous(context_candidates).items()
         if fact.get("workout") in named})
     published.update(_workout_date_facts(published))
+    published.update(_block_line_facts(block_lines))
     return published
 
 
@@ -2271,6 +2380,45 @@ def samples_status_guidance(facts: dict[str, dict]) -> str:
     lines = [_SAMPLES_GUIDANCE_TEMPLATE % key
              for _, key, _ in _SAMPLES_STATUSES if key in facts]
     return "\n".join(lines)
+
+
+# Blocks that cannot be graded: a result marked ``block_line: "invalid"``
+# (the stored line history cannot be read). Lengths are still measured; no
+# block is qualified or not. Same shape and steering as the samples statuses.
+_BLOCK_LINE_STATUS_KEY = "status:blocks_cannot_be_graded"
+_BLOCK_LINE_STATUS_SENTENCE = (
+    "Your blocks can't be graded right now: the stored qualifying heart-rate "
+    "line needs correcting, so no block is judged as qualifying or not. Their "
+    "lengths are still measured.")
+
+
+def build_block_line_status_facts(ledger) -> dict[str, dict]:
+    """Publish the cannot-be-graded status iff some result carries it."""
+    if not isinstance(ledger, list):
+        return {}
+    for record in ledger:
+        if (isinstance(record, dict) and not record.get("result_elided")
+                and block_line_invalid(record.get("result"))):
+            return {_BLOCK_LINE_STATUS_KEY: {
+                "key": _BLOCK_LINE_STATUS_KEY,
+                "display": _BLOCK_LINE_STATUS_SENTENCE,
+                "value": "blocks_cannot_be_graded",
+            }}
+    return {}
+
+
+_BLOCK_LINE_GUIDANCE_TEMPLATE = (
+    "BLOCK GRADING STATUS: this turn's blocks cannot be graded. Use {%s} as "
+    "the sentence saying so; never say a block qualified or did not, and "
+    "never call a block length a qualified one."
+)
+
+
+def block_line_status_guidance(facts: dict[str, dict]) -> str:
+    """Instruct the model to narrate the cannot-be-graded status verbatim."""
+    if not isinstance(facts, dict) or _BLOCK_LINE_STATUS_KEY not in facts:
+        return ""
+    return _BLOCK_LINE_GUIDANCE_TEMPLATE % _BLOCK_LINE_STATUS_KEY
 
 
 def citation_fact_key(sequence, doc_id: str, chunk_ix) -> str:
@@ -3841,6 +3989,7 @@ _STATUS_FACT_KEYS = frozenset({
     PLAN_DOSE_STATUS_KEY,
     _GATHERED_DATA_STATUS_KEY, _EVIDENCE_STATUS_KEY,
     _SAMPLES_STATUS_KEY, _SAMPLES_NOT_RECORDED_KEY,
+    _BLOCK_LINE_STATUS_KEY,
 })
 _ABSENT = "\x00"
 # The model's own joint before a dropped status slot ("chat: {status}",
@@ -4031,6 +4180,7 @@ STEERING_TEXTS: tuple[str, ...] = (
     _GATHERED_DATA_GUIDANCE_TEMPLATE % _GATHERED_DATA_STATUS_KEY,
     _SAMPLES_GUIDANCE_TEMPLATE % _SAMPLES_STATUS_KEY,
     _SAMPLES_GUIDANCE_TEMPLATE % _SAMPLES_NOT_RECORDED_KEY,
+    _BLOCK_LINE_GUIDANCE_TEMPLATE % _BLOCK_LINE_STATUS_KEY,
     _DECLARED_GUIDANCE_TEMPLATE % (_DECLARED_KEY_PREFIX + "..."),
     _COLD_START_GUIDANCE_HEAD,
     _COLD_START_GUIDANCE_LINE % ("...", "..."),

@@ -3080,6 +3080,9 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
         **fact_template.build_evidence_status_fact(evidence_status),
         **gathered_data_status_fact,
         **samples_status_facts,
+        # Blocks whose stored line cannot be read: no qualified figure is
+        # published, so the model needs Python's sentence for why.
+        **fact_template.build_block_line_status_facts(ledger),
         # A rating's scale is Python's to state (#558); derived from the
         # figures published above, so it exists only when a rating was read.
         **fact_template.build_rating_scale_facts(data_facts),
@@ -3240,6 +3243,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
     cold_start_guidance = fact_template.cold_start_guidance(facts)
     gathered_data_guidance = fact_template.gathered_data_status_guidance(facts)
     samples_guidance = fact_template.samples_status_guidance(facts)
+    block_line_guidance = fact_template.block_line_status_guidance(facts)
     declared_guidance = fact_template.declared_facts_guidance(facts)
     rating_scale_guidance = fact_template.rating_scale_guidance(facts)
     # Empty unless the fact set carries published plan lines, so every other
@@ -3265,6 +3269,7 @@ def _answer_fact_template(ctx: VaultContext, question: str, prompt: str,
         + (cold_start_guidance + "\n\n" if cold_start_guidance else "")
         + (gathered_data_guidance + "\n\n" if gathered_data_guidance else "")
         + (samples_guidance + "\n\n" if samples_guidance else "")
+        + (block_line_guidance + "\n\n" if block_line_guidance else "")
         + (rating_scale_guidance + "\n\n" if rating_scale_guidance else "")
         + "USER QUESTION:\n" + question.strip() + "\n\n"
         # The declared-facts note quotes one of THIS turn's keys as its

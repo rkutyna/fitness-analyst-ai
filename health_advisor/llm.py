@@ -1,5 +1,5 @@
 """Robust model runtime for the health_advisor PIPELINE (briefings + deep-dive).
-The ONLY module that talks to the model. Four backends, selected by
+The ONLY module that talks to the model. Five backends, selected by
 HA_LLM_BACKEND:
 
 There is no default backend: an unset HA_LLM_BACKEND refuses at start, and
@@ -33,6 +33,15 @@ every backend below is chosen by naming it (#99).
   any of them, so an unconfigured process refuses. It uses the same
   OpenAI-dialect transport and loops as openrouter but sends only the standard
   request fields — never OpenRouter's `provider` block or `reasoning`.
+- "anthropic": Claude on Anthropic's own Messages API, https://api.anthropic.com
+  and no other host. THIS HOST RETAINS PROMPTS, so the backend refuses to start
+  until `HA_ANTHROPIC_RETENTION_ACKNOWLEDGED=this-host-retains-prompts` says the
+  operator knows, and a deployment that serves other people can rule it out with
+  `HA_LLM_FORBID_RETAINING_HOSTS=1`. `HA_ANTHROPIC_MODEL`, `HA_ANTHROPIC_EFFORT`
+  and `HA_ANTHROPIC_API_KEY_FILE` (a file only, never an environment key) have
+  no default. It runs the same in-process loops as openrouter: the history is
+  kept in the OpenAI shape the loops read and translated to native
+  tool_use/tool_result blocks for each request.
 
 Every error degrades to "" and never raises, so the callers'
 grounding/judge/fallback gates always receive a clean string and a slow or down
@@ -418,6 +427,47 @@ OPENAI_COMPAT_API_KEY = (_OPENAI_COMPAT_API_KEY_FILE_VALUE
                          if OPENAI_COMPAT_API_KEY_FILE
                          else (_OPENAI_COMPAT_API_KEY_ENV or ""))
 
+# Claude on Anthropic's own API. The host is a constant and not a setting: no
+# environment variable (ANTHROPIC_BASE_URL included) can move it. Everything
+# else is the operator's statement and has no default.
+ANTHROPIC = "anthropic"
+ANTHROPIC_URL = "https://api.anthropic.com"
+ANTHROPIC_API_VERSION = "2026-10-21"
+APPROVED_ANTHROPIC_MODELS = frozenset({"claude-haiku-5-5"})
+# `output_config.effort`. xhigh and max are valid on the wire and left out: both
+# think far longer than the interactive deadlines here allow.
+ANTHROPIC_EFFORTS = ("low", "medium", "high")
+ANTHROPIC_MODEL = os.environ.get("HA_ANTHROPIC_MODEL")
+ANTHROPIC_EFFORT = os.environ.get("HA_ANTHROPIC_EFFORT")
+# The acknowledgement is a sentence, not a switch: `on` or `1` copied from a
+# neighbouring setting does not satisfy it.
+ANTHROPIC_RETENTION_PHRASE = "this-host-retains-prompts"
+ANTHROPIC_RETENTION_ACKNOWLEDGED = os.environ.get(
+    "HA_ANTHROPIC_RETENTION_ACKNOWLEDGED")
+# A key file only. An `ANTHROPIC_API_KEY` in the environment is never read: it
+# is commonly some other tool's key.
+ANTHROPIC_API_KEY_FILE = os.environ.get(
+    "HA_ANTHROPIC_API_KEY_FILE", "").strip()
+ANTHROPIC_API_KEY = (
+    _read_openrouter_api_key_file(
+        ANTHROPIC_API_KEY_FILE, variable="HA_ANTHROPIC_API_KEY_FILE",
+        fallback="any other key", label="Anthropic")
+    if ANTHROPIC_API_KEY_FILE else "")
+# The Messages API requires `max_tokens`; this is sent when a caller states no
+# cap of its own. Thinking counts toward it.
+ANTHROPIC_MAX_TOKENS = 16000
+# Retries of one request, all inside the caller's own timeout: the API asks for
+# backoff on 408, 409, 429 and 5xx (529 is "overloaded"), and there is no second
+# provider to fail over to here.
+ANTHROPIC_MAX_RETRIES = 2
+
+# The other side of the acknowledgement. A deployment whose users were promised
+# zero retention sets HA_LLM_FORBID_RETAINING_HOSTS (any non-empty value), and
+# the backends whose host keeps prompts are then refused whatever else is set.
+FORBID_RETAINING_HOSTS = os.environ.get(
+    "HA_LLM_FORBID_RETAINING_HOSTS", "").strip()
+RETAINING_BACKENDS = frozenset({ANTHROPIC, "codex"})
+
 # D15 (2026-08-24 amendment): this is an explicit allow-list for every
 # provider-facing entry point. Codex is approved for the solo phase only under
 # D17; that approval expires when the first other person's vault exists.
@@ -427,7 +477,7 @@ OPENAI_COMPAT_API_KEY = (_OPENAI_COMPAT_API_KEY_FILE_VALUE
 # admits the NAME only -- its destination, model and hosts are refused until
 # the operator states them (assert_backend_approved).
 APPROVED_BACKENDS = frozenset({"ollama", "openrouter", OPENAI_COMPATIBLE,
-                               "codex"})
+                               "codex", ANTHROPIC})
 
 # THE BUILT-IN OPENROUTER PROFILE (#79). Everything from here to
 # OPENROUTER_PROVIDER_TAGS is the policy that `HA_LLM_BACKEND=openrouter`
@@ -709,6 +759,7 @@ def _openrouter_wire_profile(model: str | None) -> _WireProfile:
 APPROVED_ENDPOINT_HOSTS = {
     "openrouter": frozenset({"openrouter.ai"}),
     "ollama": frozenset({"127.0.0.1", "::1", "localhost"}),
+    ANTHROPIC: frozenset({"api.anthropic.com"}),
 }
 
 # Remote endpoints must be TLS. Loopback is exempt: ollama serves plain HTTP on
@@ -785,7 +836,8 @@ def assert_endpoint_approved(backend: str | None = None) -> None:
         approved = APPROVED_ENDPOINT_HOSTS.get(backend)
         if approved is None:
             return
-        url = {"openrouter": OPENROUTER_URL, "ollama": OLLAMA_URL}[backend]
+        url = {"openrouter": OPENROUTER_URL, "ollama": OLLAMA_URL,
+               ANTHROPIC: ANTHROPIC_URL}[backend]
         remedy = ("Set the endpoint back to its default, or propose the host "
                   "with its published terms.")
     host = _endpoint_host(url)
@@ -917,6 +969,35 @@ def _assert_openai_compat_configured() -> None:
             "both set but disagree; remove one or make them identical.")
 
 
+def _assert_anthropic_configured() -> None:
+    """The anthropic checks beyond the endpoint host: every one a refusal."""
+    prefix = f"LLM backend {ANTHROPIC!r} is not approved under D15: "
+
+    def state(value) -> str:
+        return "unset" if value is None else f"set to {value!r}"
+
+    if ANTHROPIC_RETENTION_ACKNOWLEDGED != ANTHROPIC_RETENTION_PHRASE:
+        raise RuntimeError(
+            f"{prefix}this host retains prompts, and "
+            "HA_ANTHROPIC_RETENTION_ACKNOWLEDGED is "
+            f"{state(ANTHROPIC_RETENTION_ACKNOWLEDGED)}. Set it to "
+            f"{ANTHROPIC_RETENTION_PHRASE!r} only where everyone whose data "
+            "is sent has agreed to that.")
+    if ANTHROPIC_MODEL not in APPROVED_ANTHROPIC_MODELS:
+        raise RuntimeError(
+            f"{prefix}HA_ANTHROPIC_MODEL is {state(ANTHROPIC_MODEL)}; "
+            f"approved: {', '.join(sorted(APPROVED_ANTHROPIC_MODELS))}. "
+            "There is no default.")
+    if ANTHROPIC_EFFORT not in ANTHROPIC_EFFORTS:
+        raise RuntimeError(
+            f"{prefix}HA_ANTHROPIC_EFFORT is {state(ANTHROPIC_EFFORT)}; set it "
+            f"to one of: {', '.join(ANTHROPIC_EFFORTS)}. There is no default.")
+    if not ANTHROPIC_API_KEY:
+        raise RuntimeError(
+            f"{prefix}HA_ANTHROPIC_API_KEY_FILE is unset; name a mode-600 file "
+            "holding the key. A key in the environment is not read.")
+
+
 def _unset_backend_message() -> str:
     """The refusal for a process that never named a backend (#99)."""
     accepted = ", ".join(sorted(APPROVED_BACKENDS))
@@ -940,8 +1021,16 @@ def assert_backend_approved() -> None:
             "configured or found on PATH; set HA_CODEX_BIN or put codex on "
             "PATH."
         )
+    if FORBID_RETAINING_HOSTS and BACKEND in RETAINING_BACKENDS:
+        raise RuntimeError(
+            f"LLM backend {BACKEND!r} is not approved under D15: its host "
+            "retains prompts and this deployment sets "
+            "HA_LLM_FORBID_RETAINING_HOSTS.")
     # The destination, not only the name of who is meant to be at it (#138).
     assert_endpoint_approved(BACKEND)
+    if BACKEND == ANTHROPIC:
+        _assert_anthropic_configured()
+        return
     if BACKEND == OPENAI_COMPATIBLE:
         _assert_openai_compat_configured()
         return
@@ -1070,7 +1159,10 @@ def last_complete_status() -> dict:
     ``backend_error``, ``no_api_key``, ``not_called``, and
     ``provider_key_refused`` (HTTP 401/402/403 from OpenRouter: the key is
     expired, revoked, or out of credit), and ``rate_limited`` (HTTP 429). Its
-    ``detail`` carries the status code only, never a response body.
+    ``detail`` carries the status code only, never a response body. The
+    anthropic backend adds ``model_refused`` (the model declined: no text is
+    returned) and ``truncated`` (the completion cap cut the answer: the partial
+    text IS returned, and ``response_received`` is True).
 
     The return value of :func:`complete` deliberately stays a string.  A
     non-empty answer has ``outcome == "success"`` and
@@ -1273,10 +1365,17 @@ def _provider_http_outcome(exc) -> tuple[str, str] | None:
     401/402/403 (expired, revoked, out of credit) are ``provider_key_refused``;
     429 is ``rate_limited``. The detail is the status code only: a response body
     or URL can echo account details and never reaches a status or a log line.
+    On the anthropic backend a reached spend limit (HTTP 400 or 429 there) is
+    ``provider_key_refused`` too, because no retry heals it, and an answer the
+    model declined to give is ``model_refused``.
     """
+    if isinstance(exc, _AnthropicRefusal):
+        return ("model_refused", str(exc))
     if not isinstance(exc, httpx.HTTPStatusError):
         return None
     code = exc.response.status_code
+    if getattr(exc, "spend_limit", False):
+        return ("provider_key_refused", f"HTTP {code} spend limit reached")
     if code in (401, 402, 403):
         return ("provider_key_refused", f"HTTP {code}")
     if code == 429:
@@ -1570,17 +1669,18 @@ def _openrouter_deadline_timeout(*, flow: str, model: str | None,
             PLAN_PROVIDERS = ",".join(next_order)
         else:
             OPENROUTER_PROVIDERS = ",".join(next_order)
+    label = "Anthropic" if BACKEND == ANTHROPIC else "OpenRouter"
     reported = _openrouter_reported_provider(body) if body else None
     reported_text = reported if reported is not None else (
         "unknown" if body else "none")
     detail = (
-        "OpenRouter wall-clock deadline expired: "
+        f"{label} wall-clock deadline expired: "
         f"flow={flow} model={model} pin={'PLAN_PROVIDERS' if flow == 'plan' else 'OPENROUTER_PROVIDERS'} "
         f"provider_order={order!r} elapsed={time.monotonic() - started:.3f}s "
         f"timeout={timeout}s reported_provider={reported_text!r} "
         f"demoted={demoted!r} next_provider_order={next_order!r}"
     )
-    _announce("openrouter_deadline", detail)
+    _announce(f"{label.lower()}_deadline", detail)
     return _OpenRouterDeadlineTimeout(detail)
 
 
@@ -1591,7 +1691,10 @@ def _openrouter_request(payload: dict, *, timeout: float, flow: str,
 
     Serves both OpenAI-dialect backends. On ``openai_compatible`` the URL is the
     operator's base URL and the Authorization header is sent only when a key is
-    configured; the openrouter request is built exactly as before #79.
+    configured; the openrouter request is built exactly as before #79. It also
+    carries the anthropic backend's request, whose body is already native, so
+    the socket deadline below exists once; ``_anthropic_request`` is that
+    backend's caller.
     """
     started = time.monotonic()
     deadline = started + float(timeout)
@@ -1600,6 +1703,10 @@ def _openrouter_request(payload: dict, *, timeout: float, flow: str,
         request_url = f"{(OPENAI_COMPAT_URL or '').rstrip('/')}/chat/completions"
         headers = ({"Authorization": f"Bearer {OPENAI_COMPAT_API_KEY}"}
                    if OPENAI_COMPAT_API_KEY else {})
+    elif BACKEND == ANTHROPIC:
+        request_url = f"{ANTHROPIC_URL}/v1/messages"
+        headers = {"x-api-key": ANTHROPIC_API_KEY,
+                   "anthropic-version": ANTHROPIC_API_VERSION}
     else:
         request_url = f"{OPENROUTER_URL}/chat/completions"
         headers = {"Authorization": f"Bearer {_openrouter_api_key()}"}
@@ -1637,6 +1744,8 @@ def _openrouter_request(payload: dict, *, timeout: float, flow: str,
                 with client.stream("POST", request_url, json=payload,
                                    headers=headers) as resp:
                     handles["response"] = resp
+                    if BACKEND == ANTHROPIC:
+                        _raise_for_anthropic_status(resp)
                     resp.raise_for_status()
                     for chunk in resp.iter_bytes():
                         body.extend(chunk)
@@ -1679,6 +1788,298 @@ def _openrouter_request(payload: dict, *, timeout: float, flow: str,
         deadline_timer.cancel()
         if deadline_timer.is_alive():
             deadline_timer.join()
+
+
+class _AnthropicStatusError(httpx.HTTPStatusError):
+    """A non-2xx Messages response, described without its message text.
+
+    ``str()`` names the status, the API's ``error.type`` and the request id.
+    The message itself is read once, for the spend-limit check, and dropped: it
+    can echo the request.
+    """
+
+    def __init__(self, response: httpx.Response):
+        try:
+            error = json.loads(response.content).get("error") or {}
+            kind = str(error.get("type") or "unknown_error")
+            message = str(error.get("message") or "")
+            code = (error.get("details") or {}).get("error_code")
+        except (ValueError, AttributeError):
+            kind, message, code = "unreadable_error", "", None
+        if not re.fullmatch(r"[a-z_]{1,64}", kind):
+            kind = "unknown_error"
+        request_id = response.headers.get("request-id", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request_id):
+            request_id = "unknown"
+        # A limit the account owner set answers 400 invalid_request_error with
+        # no error code; the documented start of its message is the only mark.
+        # If that wording moves, the outcome degrades to backend_error.
+        self.spend_limit = (
+            kind == "billing_error" or code == "enforced_spend_limit_reached"
+            or message.startswith("You have reached your specified"))
+        self.should_retry = response.headers.get("x-should-retry")
+        self.retry_after = response.headers.get("retry-after")
+        super().__init__(
+            f"HTTP {response.status_code} {kind} (request {request_id})",
+            request=response.request, response=response)
+
+
+class _AnthropicRefusal(RuntimeError):
+    """``stop_reason: refusal``: a 200 whose content must not be used."""
+
+
+def _raise_for_anthropic_status(response: httpx.Response) -> None:
+    if response.status_code != 200:
+        response.read()
+        raise _AnthropicStatusError(response)
+
+
+def _anthropic_retry_delay(exc: Exception, attempt: int) -> float | None:
+    """Seconds to wait before trying again, or None when a retry cannot help."""
+    backoff = 0.5 * 2 ** attempt
+    if not isinstance(exc, _AnthropicStatusError):
+        return backoff
+    if exc.spend_limit or exc.should_retry == "false":
+        return None
+    code = exc.response.status_code
+    if not (code in (408, 409, 429) or code >= 500
+            or exc.should_retry == "true"):
+        return None
+    try:
+        return max(0.0, float(exc.retry_after))
+    except (TypeError, ValueError):
+        return backoff
+
+
+def _anthropic_request(payload: dict, *, timeout: float, flow: str) -> dict:
+    """POST one Messages body, retrying inside ``timeout`` where that can help.
+
+    ``timeout`` bounds the whole call, retries and waits included, so a caller's
+    deadline means what it does on every other backend. A wait that would pass
+    it is not taken: the error is raised now, not after a pointless sleep.
+    """
+    deadline = time.monotonic() + float(timeout)
+    for attempt in range(ANTHROPIC_MAX_RETRIES + 1):
+        try:
+            return _openrouter_request(
+                payload, timeout=max(0.0, deadline - time.monotonic()),
+                flow=flow, model=payload["model"], providers="")
+        except (_AnthropicStatusError, httpx.ConnectError) as exc:
+            delay = _anthropic_retry_delay(exc, attempt)
+            if (delay is None or attempt == ANTHROPIC_MAX_RETRIES
+                    or time.monotonic() + delay >= deadline):
+                raise
+            # stderr only: an announced loop event would mark the answer that
+            # follows as a failed one.
+            print(f"[llm.anthropic_retry] attempt={attempt + 1} "
+                  f"delay={delay:.1f}s {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _anthropic_tools(tools) -> list[dict]:
+    """The loops' OpenAI tool schemas in the Messages API's shape."""
+    out = []
+    for tool in tools:
+        fn = tool.get("function") or {}
+        out.append({"name": fn.get("name"),
+                    "description": fn.get("description") or "",
+                    "input_schema": fn.get("parameters")
+                    or {"type": "object", "properties": {}}})
+    return out
+
+
+def _anthropic_messages(messages: list[dict]) -> list[dict]:
+    """Translate the loops' OpenAI-shaped history to Messages turns.
+
+    Consecutive user-side messages become ONE user turn with every tool_result
+    first, which is what the API requires of a turn that answers tool calls (the
+    loops may add a user note between two results). An assistant turn whose
+    ``reasoning_details`` is present is sent back exactly as it was received;
+    without it (no thinking, or dropped after a history edit) the turn is
+    rebuilt from its text and calls.
+    """
+    out: list[dict] = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content") or ""
+        if role == "assistant":
+            blocks = message.get("reasoning_details")
+            if not blocks:
+                blocks = ([{"type": "text", "text": content}]
+                          if content.strip() else [])
+                for call in message.get("tool_calls") or []:
+                    args, _ = _decode_call_args(call)
+                    blocks.append({
+                        "type": "tool_use", "id": call.get("id"),
+                        "name": (call.get("function") or {}).get("name"),
+                        "input": args if isinstance(args, dict) else {}})
+            if blocks:
+                out.append({"role": "assistant", "content": list(blocks)})
+            continue
+        if role not in ("user", "tool"):
+            raise ValueError(f"unsupported message role {role!r}")
+        if not out or out[-1]["role"] != "user":
+            out.append({"role": "user", "content": []})
+        turn = out[-1]["content"]
+        if role == "tool":
+            at = sum(block["type"] == "tool_result" for block in turn)
+            turn.insert(at, {"type": "tool_result",
+                             "tool_use_id": message.get("tool_call_id"),
+                             "content": content})
+        elif content.strip():
+            turn.append({"type": "text", "text": content})
+    return [turn for turn in out if turn["content"]]
+
+
+def _anthropic_payload(messages: list[dict], *, max_tokens: int | None,
+                       tools=None) -> dict:
+    """One Messages body.
+
+    No sampling parameter is ever sent: the API version refuses them all, so a
+    caller's ``options`` have nothing to map to here. A request with tools is a
+    loop turn whose prefix is sent again, and is cached: one breakpoint after
+    the tool definitions (shared by every question that carries them) and the
+    automatic one at the end of the history. A single-shot prompt is not: a
+    cache write costs more than plain input and nothing reads it back. Caching
+    changes no text the model sees.
+    """
+    payload = {
+        "model": ANTHROPIC_MODEL,
+        "max_tokens": max_tokens or ANTHROPIC_MAX_TOKENS,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": ANTHROPIC_EFFORT},
+    }
+    if tools:
+        payload["tools"] = _anthropic_tools(tools)
+        payload["tools"][-1]["cache_control"] = {"type": "ephemeral"}
+        payload["tool_choice"] = {"type": "auto"}
+        payload["cache_control"] = {"type": "ephemeral"}
+    payload["messages"] = _anthropic_messages(messages)
+    return payload
+
+
+# The stop reasons with a usable body, in the finish_reason words the loops and
+# the question log already use. `refusal` raises, and so does anything not
+# listed (`pause_turn` belongs to server tools, which are never declared): an
+# unknown reason to stop is a failure to report, not an answer to publish.
+_ANTHROPIC_FINISH_REASONS = {
+    "end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls",
+    "max_tokens": "length", "model_context_window_exceeded": "length",
+}
+
+
+def _anthropic_message(data: dict) -> dict:
+    """One Messages response as the assistant message the loops read."""
+    stop = data.get("stop_reason")
+    if stop == "refusal":
+        category = (data.get("stop_details") or {}).get("category")
+        raise _AnthropicRefusal(
+            f"stop_reason refusal, category {category or 'not given'}")
+    finish = _ANTHROPIC_FINISH_REASONS.get(stop)
+    if finish is None:
+        raise RuntimeError(f"unhandled Anthropic stop_reason {stop!r}")
+    blocks = [block for block in data.get("content") or []
+              if block.get("type") != "text" or block.get("text")]
+    calls = []
+    for index, block in enumerate(blocks):
+        if block.get("type") != "tool_use":
+            continue
+        arguments = json.dumps(block.get("input") or {})
+        if finish == "length" and index == len(blocks) - 1:
+            # Cut off inside this call: its input is whatever had arrived, and
+            # reads as complete. Make it undecodable, so the loop tells the
+            # model so and does not run the tool on half its arguments.
+            arguments = arguments[:-1]
+        calls.append({"id": block.get("id"), "type": "function",
+                      "function": {"name": block.get("name"),
+                                   "arguments": arguments}})
+    msg = {"role": "assistant", "_finish_reason": finish,
+           "content": "".join(block["text"] for block in blocks
+                              if block.get("type") == "text")}
+    if calls:
+        msg["tool_calls"] = calls
+    if any(block.get("type") in ("thinking", "redacted_thinking")
+           for block in blocks):
+        # The whole turn, not only the thinking: the API wants it unmodified.
+        msg["reasoning_details"] = blocks
+        msg["_replay_reasoning"] = True
+    return msg
+
+
+def _anthropic_usage(data: dict) -> dict:
+    """Messages usage in the normalised shape. ``input_tokens`` there excludes
+    cached tokens; ``prompt_tokens`` here is the whole prompt, as elsewhere."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    read = _token_count(usage.get("cache_read_input_tokens"))
+    write = _token_count(usage.get("cache_creation_input_tokens"))
+    details = usage.get("output_tokens_details")
+    return {"prompt_tokens": _token_count(usage.get("input_tokens")) + read + write,
+            "cached_tokens": read, "cache_write_tokens": write,
+            "completion_tokens": _token_count(usage.get("output_tokens")),
+            "reasoning_tokens": _token_count(
+                details.get("thinking_tokens")
+                if isinstance(details, dict) else None)}
+
+
+def _anthropic_post(messages: list[dict], *, tools, timeout, flow: str,
+                    max_tokens: int | None) -> tuple[dict, int]:
+    """One Messages turn: (assistant message in the loops' shape, prompt tokens).
+
+    Raises on transport error, non-200, refusal or an unhandled stop reason;
+    the callers own the degrade-to-empty contract.
+    """
+    payload = _anthropic_payload(messages, max_tokens=max_tokens, tools=tools)
+    call_started = time.monotonic()
+    data: dict = {}
+    try:
+        data = _anthropic_request(payload, timeout=timeout, flow=flow)
+        return _anthropic_message(data), _anthropic_usage(data)["prompt_tokens"]
+    finally:
+        stop = data.get("stop_reason") if isinstance(data, dict) else None
+        _record_model_call(
+            time.monotonic() - call_started, _anthropic_usage(data),
+            finish_reason=_ANTHROPIC_FINISH_REASONS.get(stop, stop))
+
+
+def _anthropic_complete(prompt: str, *, timeout: float, flow: str,
+                        max_tokens: int | None) -> str:
+    """``complete()`` on the anthropic backend, status included."""
+    def fail(outcome: str, detail: str, *, request_made: bool = True) -> str:
+        _set_complete_status(outcome=outcome, response_received=False,
+                             request_made=request_made, detail=detail)
+        return ""
+
+    # The entry-point gate, re-applied per call as on openai_compatible: a
+    # caller that skipped startup must not reach a host nobody acknowledged.
+    try:
+        assert_backend_approved()
+    except RuntimeError as exc:
+        return fail("backend_error", str(exc), request_made=False)
+    try:
+        msg, _ = _anthropic_post([{"role": "user", "content": prompt}],
+                                 tools=None, timeout=timeout, flow=flow,
+                                 max_tokens=max_tokens)
+    except httpx.TimeoutException as exc:
+        return fail("timeout", f"{type(exc).__name__}: {exc}")
+    except Exception as exc:
+        typed = _provider_http_outcome(exc)
+        return fail(*(typed or ("backend_error",
+                                f"{type(exc).__name__}: {exc}")))
+    text = _strip_think(msg["content"]).strip()
+    truncated = msg["_finish_reason"] == "length"
+    if not text:
+        return fail("empty_response",
+                    "the completion cap was reached before any text"
+                    if truncated else "model content was empty")
+    _set_complete_status(
+        outcome="truncated" if truncated else "success",
+        response_received=True, request_made=True,
+        detail="the completion cap cut this answer" if truncated else "",
+        text_length=len(text))
+    return text
 
 
 def _openrouter_api_key() -> str:
@@ -1758,6 +2159,8 @@ def complete(prompt: str, *, think: bool = False, timeout: int | None = None,
             # stated `off` buys the short one.
             timeout = (TIMEOUT_BRIEF if openrouter_reasoning == "off"
                        else TIMEOUT_THINK)
+        elif BACKEND == ANTHROPIC:
+            timeout = TIMEOUT_THINK  # every effort level may think
         else:
             timeout = TIMEOUT_THINK if think else TIMEOUT_BRIEF
     if BACKEND == "codex":
@@ -1772,6 +2175,10 @@ def complete(prompt: str, *, think: bool = False, timeout: int | None = None,
             text_length=len(text),
         )
         return text
+    if BACKEND == ANTHROPIC:
+        # One stated model serves both flows; the plan pair is OpenRouter's.
+        return _anthropic_complete(prompt, timeout=timeout, flow=flow,
+                                   max_tokens=max_tokens)
     if BACKEND in (OPENAI_COMPATIBLE, "openrouter"):
         if BACKEND == OPENAI_COMPATIBLE:
             # The entry-point gate, re-applied per call: a direct caller that
@@ -2767,8 +3174,11 @@ def _ledger_index_text(ledger_path) -> str:
     return "\n".join(lines)
 
 
-# The backends served by the in-process OpenAI-dialect loop (#128, #79).
-_OPENAI_DIALECT_BACKENDS = frozenset({"openrouter", OPENAI_COMPATIBLE})
+# The backends served by the in-process OpenAI-dialect loop (#128, #79). The
+# anthropic backend is one of them because the loop's HISTORY is in that shape;
+# _openrouter_post hands it to the native transport, which translates it.
+_OPENAI_DIALECT_BACKENDS = frozenset({"openrouter", OPENAI_COMPATIBLE,
+                                      ANTHROPIC})
 
 
 def _openrouter_ready(on_log=None) -> bool:
@@ -2785,8 +3195,9 @@ def _openrouter_ready(on_log=None) -> bool:
     except Exception as exc:
         _announce(f"{BACKEND or 'unset'}_not_approved", str(exc), on_log=on_log)
         return False
-    if BACKEND == OPENAI_COMPATIBLE:
-        # A key is optional here: a local server usually takes none.
+    if BACKEND in (OPENAI_COMPATIBLE, ANTHROPIC):
+        # A key is optional on the first (a local server usually takes none);
+        # on the second the gate above has already required it.
         return True
     if not _openrouter_api_key():
         _announce("openrouter_no_api_key",
@@ -2855,6 +3266,10 @@ def _openrouter_post(messages: list[dict], *, tools, timeout, options=None,
         # measured turn spent 43,001 reasoning tokens. Bound the whole
         # completion; the reasoning level itself stays the global knob.
         max_tokens = max_tokens or TOOL_LOOP_MAX_TOKENS
+    if BACKEND == ANTHROPIC:
+        return _anthropic_post(_payload_messages(messages), tools=tools,
+                               timeout=timeout, flow="tool_loop",
+                               max_tokens=max_tokens)
     openrouter = BACKEND != OPENAI_COMPATIBLE
     wire_messages = _payload_messages(messages)
     if openrouter:
@@ -3472,11 +3887,12 @@ def research_loop(prompt, *, ctx, extra_tools, compact_state, think=True, num_ct
                 msg, pec = _post()
             except Exception as e:
                 typed = _provider_http_outcome(e)
-                if typed is not None and typed[0] == "provider_key_refused":
-                    # A refused key does not heal between turns: stop now
-                    # rather than spend the retry budget on the same 401.
-                    _announce("provider_key_refused", typed[1],
-                              on_log=on_log, turn=turn)
+                if typed is not None and typed[0] in ("provider_key_refused",
+                                                      "model_refused"):
+                    # A refused key does not heal between turns, and neither
+                    # does a declined conversation: stop now rather than spend
+                    # the retry budget on the same refusal.
+                    _announce(typed[0], typed[1], on_log=on_log, turn=turn)
                     return _research_response(last_content)
                 turn_errors += 1
                 last_typed = typed

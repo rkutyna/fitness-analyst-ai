@@ -793,6 +793,8 @@ def _health(ctx, corpus_path: str | None = None):
             # on its token being present, never on parsing engine_build, and
             # an older client ignores the list. Tokens are only ever added.
             "capabilities": sorted(CAPABILITIES),
+            # Which backend receives model prompts: a name, never a key.
+            "llm_backend": llm.BACKEND,
             "openrouter_api_key_source": llm.OPENROUTER_API_KEY_SOURCE,
             **_corpus_status(corpus_path)}
     if payload["workout_elevation_supported"]:

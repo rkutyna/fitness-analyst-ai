@@ -550,12 +550,14 @@ def _verify_ask_answer(conn, prose: str, claims, ledger: list[dict],
 
 _BACKEND_UNAVAILABLE_OUTCOMES = frozenset({
     "openrouter_not_approved", "openrouter_provider_mismatch",
+    "anthropic_not_approved",
     "openrouter_no_api_key", "binary_missing", "auth_failure", "no_api_key",
     "provider_key_refused",
 })
 _TRANSPORT_FAILURE_OUTCOMES = frozenset({
     "tool_loop_error", "tool_loop_deadline", "tool_loop_turns_exhausted",
-    "timeout", "rate_limited", "nonzero_exit", "process_error",
+    "timeout", "rate_limited", "model_refused", "nonzero_exit",
+    "process_error",
     "backend_error", "research_loop_error", "research_loop_turns_exhausted",
     "research_loop_turn_error_budget",
 })

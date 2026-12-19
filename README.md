@@ -199,7 +199,7 @@ unconfined.
 The LLM layer is pluggable and is the only module that talks to a model. Select a
 backend with `HA_LLM_BACKEND`. **There is no default**: if the variable is unset
 the process refuses to start, with a message naming the variable and the accepted
-values (`ollama`, `openai_compatible`, `openrouter`, `codex`). A backend that
+values (`ollama`, `openai_compatible`, `openrouter`, `anthropic`, `codex`). A backend that
 receives your health data is chosen by naming it, never by absence:
 
 | Backend | What it is | Where data goes |
@@ -207,6 +207,7 @@ receives your health data is chosen by naming it, never by absence:
 | `ollama` | Direct `/api/chat` against a local Ollama server | Stays on your machine |
 | `openai_compatible` | Any OpenAI-compatible chat-completions endpoint you name | Wherever you point it, and only hosts you list |
 | `openrouter` | OpenRouter, with the engine's built-in reviewed provider profile | A third party you must explicitly pin |
+| `anthropic` | Claude on Anthropic's own Messages API | `api.anthropic.com`, which **keeps prompts for a time**; you must acknowledge that |
 | `codex` | A `codex exec` subprocess using ChatGPT auth; chosen only by setting `HA_LLM_BACKEND=codex` | A third party |
 
 The OpenRouter path will not start without an explicit provider pin, with
@@ -262,6 +263,24 @@ per-model provider table in `health_advisor/llm.py`. Nothing selects that profil
 unless you name it. If you want OpenRouter under your own policy, point
 `openai_compatible` at `https://openrouter.ai/api/v1` and list `openrouter.ai`.
 Then OpenRouter chooses the serving provider, because no pin is sent.
+
+### Claude on Anthropic's API
+
+`HA_LLM_BACKEND=anthropic` sends prompts to `https://api.anthropic.com` and to no
+other host; no variable can change that. Unlike the endpoints in the OpenRouter
+profile, this host retains prompts (see Anthropic's data retention terms for how
+long), so the process refuses to start until you say that you know:
+
+| Variable | Meaning |
+|---|---|
+| `HA_ANTHROPIC_RETENTION_ACKNOWLEDGED` | Must be exactly `this-host-retains-prompts` |
+| `HA_ANTHROPIC_MODEL` | `claude-haiku-5-5` |
+| `HA_ANTHROPIC_EFFORT` | `low`, `medium` or `high` |
+| `HA_ANTHROPIC_API_KEY_FILE` | A mode 600 or 400 file holding the key. A key in the environment is not read |
+
+None has a default. If you run the engine for other people who were promised zero
+retention, set `HA_LLM_FORBID_RETAINING_HOSTS=1` there: the backend is then
+refused whatever else is set.
 
 ### Grounding switches for `/v1/ask`
 

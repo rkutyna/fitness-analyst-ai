@@ -135,7 +135,7 @@ a model — at the entry point of every provider-facing process, and again on th
 response.
 
 **1. The backend must be on an allow-list.** `ollama`, `openai_compatible`,
-`openrouter`, and `codex`. Anything else refuses to start, and so does naming
+`openrouter`, `anthropic`, and `codex`. Anything else refuses to start, and so does naming
 nothing: an unset `HA_LLM_BACKEND` has no default and is refused with a message
 listing these values. `codex` is available only by naming it. Being on the list
 admits a backend's name only. `openai_compatible` also needs you to state its
@@ -147,7 +147,8 @@ the built-in profile that rules 3 to 6 describe.
 provider pin says who the API routes your request to; it says nothing about who
 receives the request in the first place, and the endpoint URL is an environment
 variable. So the URL's host is parsed and compared against a per-backend set —
-`openrouter.ai` for OpenRouter, loopback only for Ollama, and exactly the hosts
+`openrouter.ai` for OpenRouter, `api.anthropic.com` for Anthropic (a constant
+there, with no variable to change it), loopback only for Ollama, and exactly the hosts
 you listed for `openai_compatible`. Substring matching is
 explicitly rejected as unsafe: `https://openrouter.ai.attacker.example/` contains
 the string `openrouter.ai` and is a different host. Non-loopback endpoints must
@@ -190,6 +191,15 @@ matching. A mismatch raises and is announced.
 be `on`, `off`, or `low`. Unset or misspelled refuses startup rather than
 silently accepting the model's own default, because reasoning mode changes both
 cost and what is transmitted.
+
+**7. A host that retains prompts must be acknowledged, in words.** The OpenRouter
+profile admits only zero-retention endpoints. `anthropic` is a direct connection
+to a host that keeps prompts, so it refuses to start unless
+`HA_ANTHROPIC_RETENTION_ACKNOWLEDGED` is exactly `this-host-retains-prompts`; `1`
+or `on` is not enough. A deployment that serves other people can rule such hosts
+out with `HA_LLM_FORBID_RETAINING_HOSTS`, which wins over the acknowledgement. It
+covers `anthropic` and `codex`. It cannot judge an `openai_compatible` endpoint,
+whose terms only you know.
 
 A provider is added to the allow-list only against its published terms — data
 retention and training policies read and recorded — and absent evidence counts as
